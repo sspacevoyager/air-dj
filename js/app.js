@@ -10,6 +10,7 @@
 //   hands           hand tracking (MediaPipe), pinch / pad / pistol / fist detection, smoothing
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
+//   presets         sets of effects that land on the beat: keys, panel pads, Shift gestures (presets.js)
 //   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
 //   recording       takes: WebCodecs video + raw sound stems, the sync preview, MP4 export
 // Other files: gestures.js (recognising pinch, pads, fist, finger gun), lab.js (scoring recorded gestures),
@@ -25,6 +26,7 @@ import { createRecognizer, dist, PADS } from "./gestures.js";
 import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, teach, classifyWith, TAKE_VERSION } from "./lab.js";
 import { validModel } from "./classifier.js";
 import { run as dbRun } from "./db.js";
+import { createPresets } from "./presets.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -384,6 +386,15 @@ function hiss(type, freq, t, dur, peak, q = 0.8, out = padBus) {
 }
 const SOUNDS = {
   "HI-HAT": t => hiss("highpass", 7500, t, 0.07, 0.6),
+  // presets: the hit of a drop (a deep boom under a crash), and a noise sweep rising for dur seconds into it
+  IMPACT: t => { tone("sine", 120, 32, t, 1.1, 1.6); hiss("highpass", 5000, t, 1.6, 0.5); hiss("lowpass", 900, t, 0.5, 0.9); },
+  RISER: (t, dur) => {
+    const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), a = ctx.createGain();
+    src.buffer = noise; src.loop = true; f.type = "bandpass"; f.Q.value = 2.5;
+    f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(9000, t + dur);
+    a.gain.setValueAtTime(0, t); a.gain.linearRampToValueAtTime(0.45, t + dur * 0.95); a.gain.linearRampToValueAtTime(0, t + dur);
+    src.connect(f); f.connect(a); a.connect(padBus); src.start(t); src.stop(t + dur + 0.05); src.onended = () => a.disconnect();
+  },
   // pistol cock right after each shot (recording; nothing until it has loaded)
   RELOAD: t => { if (cockBuf) playSample(cockBuf, t, PISTOL_COCK_LEVEL); },
   GUNSHOT: t => {
@@ -1814,7 +1825,10 @@ function frame(nowMs) {
       label: res.handedness?.[i]?.[0]?.categoryName, score: res.handedness?.[i]?.[0]?.score }));
     const { L, R, events } = hands.update(seen, now);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
-    for (const e of events) { if (e.type === "shot") shootPistol(e.side, e.hand); else firePad(e.side, e.finger, e.pos); }
+    for (const e of events) {
+      if (e.type === "shot" && shiftHeld(now)) pressBound("shot"); else if (e.type === "shot") shootPistol(e.side, e.hand);
+      else firePad(e.side, e.finger, e.pos);
+    }
     labFrame(seen, now);
   }
   const left = alive("L", now), right = alive("R", now);
@@ -1827,8 +1841,11 @@ function frame(nowMs) {
   // a hand holding crush / octaves uses its height for that, so it must not also move volume or echo
   state.bassOn = keyBass || (!!left && sides.L.pad === 12);   // bass boost: left thumb held on the middle finger
   const crushHeld = !!left && sides.L.pad === 16;
-  const octHeld = !!right && (sides.R.pad === 16 || sides.R.pad === 20);   // octaves or siren: the right hand's height is busy
-  const sirenHeld = !!right && sides.R.pad === 20;
+  // Shift (a left fist): the right hand's pads call presets, not their own effects
+  const shift = shiftHeld(now), rPad = right && !shift ? sides.R.pad : null;
+  shiftPads(shift && right ? sides.R.pad : null);
+  const octHeld = rPad === 16 || rPad === 20;   // octaves or siren: the right hand's height is busy
+  const sirenHeld = rPad === 20;
   if (!(crushHeld || octHeld))
     state.vol = left && right ? norm(dist(left.mid, right.mid) / W, HANDS_NEAR, HANDS_FAR) * VOL_MAX
                               : VOL_DEFAULT;  // volume needs both hands; otherwise back to normal
@@ -1856,7 +1873,14 @@ function frame(nowMs) {
   if (crushY !== null) crushPick = pickStep(norm(crushY, HOLD_LOW, HOLD_HIGH), crushPick, CRUSH_STEPS.length - 1, HOLD_HYST);
   state.crush = crushY !== null ? 1 + crushPick : 0;
   // beat roll: held while the right thumb stays on the middle fingertip (or B is held)
-  const rollOn = keyRoll || (!!right && sides.R.pad === 12);
+  // presets in force (on the beat) go on top of what the hands set
+  const pre = runPresets();
+  if (pre.set.filter !== undefined) state.filterStep = Math.min(state.filterStep, pre.set.filter);
+  if (pre.set.echo !== undefined) state.echo = Math.max(state.echo, pre.set.echo);
+  if (pre.set.crush !== undefined) state.crush = Math.max(state.crush, pre.set.crush);
+  if (pre.set.bass) state.bassOn = true;
+  if (pre.set.oct !== undefined && oct) { state.octOn = true; state.oct = pre.set.oct; }
+  const rollOn = keyRoll || rPad === 12;
   updateJungle();
   // air-raid siren: right thumb held on the pinky (or S + mouse); hand height = pitch
   const sirenY = sirenHeld ? norm(right.palm[1] / CAM_H, HOLD_LOW, HOLD_HIGH) : keySiren ? norm(mouseY, HOLD_LOW, HOLD_HIGH) : null;
@@ -1919,6 +1943,7 @@ function frame(nowMs) {
   drawBursts(now);
   if (counting) label(W / 2, CAM_H * 0.42, "RECORDING IN", String(counting), 180);
   drawLab(now);
+  drawPresets(pre, shift, left);
   drawSubtitles();
   if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
   g.restore();
@@ -2047,15 +2072,75 @@ addEventListener("keydown", e => {
   if (k === "h") keyOct = true;
   if (k === "s") keySiren = true;
   if (k === "t") keyBrake = true;
+  const preset = presets.list.find(x => x.key === k);
+  if (preset) presets.press(preset.id, beatNow());
   if (k === "x") keyThrow = true;               // throw it away (works while the song is held stopped: hold T)
   if (k === "e") { laserOn = !laserOn; log(`Laser eyes ${laserOn ? "on" : "off"}`); }
   if (k === "b") keyRoll = true;
   if (k === "c") keyCrushHeld = true;
   if (k === " ") { e.preventDefault(); togglePause(); }
 });
-addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
+addEventListener("keyup", e => { const k = e.key.toLowerCase(); const held = presets.list.find(x => x.key === k); if (held) presets.release(held.id, beatNow()); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
 addEventListener("blur", () => { keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
 canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; });   // mouse height stands in for hand height (keys H / C / S)
+
+// ---------------------------------------------------------------- presets
+// Sets of effects switched on with one move, landing on the beat (presets.js keeps the queue and the timing).
+// Three ways in: their keys, the pads in the panel, and Shift gestures: while the left hand is a fist, the right
+// hand's thumb pads and its finger-gun shot call the presets bound to them.
+const presets = createPresets();
+// where the song is, in beats (on its own beat grid; by the clock when nothing with a tempo plays)
+const beatNow = () => source && tracks[idx]?.grid ? (songPos - tracks[idx].grid.phase) * bpm / 60 : performance.now() / 1000 * bpm / 60;
+// (2 tracked frames of fist: quicker than a record stop needs, so Shift is in place before the right hand moves)
+const shiftHeld = now => !!alive("L", now) && sides.L.fistN >= 2 && !!alive("R", now) && hands.pose("R", now) !== "fist";
+const bound = what => presets.list.find(p => p.bind === what);
+const pressBound = what => { const p = bound(what); if (p) presets.press(p.id, beatNow()); };
+let shiftPad = null;                             // the right-hand pad held under Shift
+function shiftPads(pad) {
+  if (pad === shiftPad) return;
+  const was = shiftPad && bound("pad" + shiftPad);
+  if (was) presets.release(was.id, beatNow());
+  shiftPad = pad;
+  if (pad) pressBound("pad" + pad);
+}
+let presetSig = "";
+function runPresets() {                          // every frame: what is on, and the one-off sound / flash of what just started
+  const pre = presets.tick(beatNow());
+  for (const p of pre.fired) {
+    log(`Preset: ${p.name}`);
+    if (ctx && !paused && p.sound) SOUNDS[p.sound](ctx.currentTime + 0.005, (p.beats || 4) * 60 / (bpm * state.speed));
+    if (p.flash) flashUntil = performance.now() / 1000 + FLASH_TIME;
+  }
+  const sig = pre.active.join() + "|" + pre.pending.map(q => q.id).join();
+  if (sig !== presetSig) {                       // the panel pads: lit while on, blinking while waiting for the beat
+    presetSig = sig;
+    for (const b of $("presetPads").children) {
+      b.classList.toggle("on", pre.active.includes(b.dataset.id));
+      b.classList.toggle("wait", pre.pending.some(q => q.id === b.dataset.id));
+    }
+  }
+  return pre;
+}
+function drawPresets(pre, shift, left) {         // on the video: what is on, what is about to land, and Shift
+  const name = id => presets.list.find(p => p.id === id).name.toUpperCase();
+  const texts = [...pre.pending.map(q => `${name(q.id)}${q.on ? "" : " OFF"} IN ${Math.max(1, Math.ceil(q.in))}`), ...pre.active.map(name)];
+  g.save(); g.textAlign = "left"; g.textBaseline = "top"; g.font = "600 30px -apple-system, Helvetica, Arial, sans-serif";
+  g.shadowColor = "rgba(0,0,0,.9)"; g.shadowBlur = 6;
+  texts.forEach((text, i) => { g.fillStyle = i < pre.pending.length ? "#ffd479" : "#3dff86"; g.fillText(text, 24, 150 + i * 40); });
+  g.restore();
+  if (shift && left) label(left.palm[0], left.palm[1] - 70, "", "SHIFT", 34);
+}
+const SHIFT_NAMES = { pad12: "middle", pad16: "ring", pad20: "pinky", shot: "gun" };
+$("presetPads").replaceChildren(...presets.list.map(p => {
+  const b = document.createElement("button"), k = document.createElement("kbd");
+  b.dataset.id = p.id; b.textContent = p.name + " "; k.textContent = p.key; b.append(k);
+  b.title = { toggle: "On / off", hold: "On while held", shot: "Fires once" }[p.mode]
+    + (p.quant === 4 ? ", on the next bar" : p.quant ? ", on the next beat" : ", at once")
+    + (p.bind ? `. Shift gesture: left fist + right ${SHIFT_NAMES[p.bind]}` : "");
+  b.onpointerdown = () => presets.press(p.id, beatNow());
+  b.onpointerup = b.onpointerleave = () => { presets.release(p.id, beatNow()); b.blur(); };
+  return b;
+}));
 
 // ---------------------------------------------------------------- gesture lab
 // Record takes of each gesture (the hand points plus the cues you followed) and see how well they were recognised.

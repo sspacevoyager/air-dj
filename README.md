@@ -37,6 +37,21 @@ away). A face on screen sometimes gets laser eyes on a kick.
 **6** jungle loop · **B** roll · **C** crush · **H** octaves · **S** siren (mouse height = hand height) ·
 **T** record stop · **X** throw away · **E** laser eyes on / off
 
+## Presets
+
+Sets of effects in one move, landing on the beat: ask for one and it starts on the next bar (Dub: next beat).
+
+| Preset | Key | Shift gesture | What it does |
+|---|---|---|---|
+| Breakdown | 7 | right thumb on middle | filter down to 800 Hz, echo; again = off |
+| Build-up | 8 | right thumb on ring | filter opens over 8 bars with a riser, then ends |
+| Drop | 9 | right finger-gun shot | clears the rest, impact, bass boost for 4 bars |
+| Dub | 0 | right thumb on pinky (hold) | heavy echo, filter half closed, while held |
+| Reset | - | | everything off, at once |
+
+**Shift** = hold your left hand as a fist: the right hand's pads then call presets, not their own effects. The
+panel's Presets pads do the same with a click.
+
 ## Recording
 
 - "Takes start from track 1" counts in 3-2-1 and starts the playlist with the take; N / P switch on the beat.

@@ -179,3 +179,34 @@ test("teach my hand: a pad the built-in rules miss works live after training on 
   await expect(page.locator("#labUse")).toBeChecked();
   expect(errors).toEqual([]);
 });
+
+test("presets: keys and panel pads land on the beat; a left fist turns right-hand pads into presets", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  // on the test's signal: left fist (Shift) with the right thumb on the pinky for 3 s
+  await useFakeHands(page, `(t, { hand, POSES }) => {
+    const s = window.shiftAt && t - window.shiftAt;
+    if (!(s > 0 && s < 3.6)) return [hand("L"), hand("R")];
+    return [hand("L", POSES.fist), hand("R", s > 0.3 && s < 3.3 ? POSES.pad(20) : POSES.open)];   // fist first, as a person would
+  }`);
+  await startApp(page, [makeSong(info.outputPath("song.wav"), { secs: 60 })]);
+  const pad = name => page.locator("#presetPads button", { hasText: name });
+  await page.keyboard.press("7");                                    // Breakdown: queued, then on at the bar
+  await expect.poll(() => logs.some(l => l === "Preset: Breakdown"), { timeout: 5000 }).toBe(true);
+  await expect(pad("Breakdown")).toHaveClass(/on/);
+  await expect.poll(() => logs.some(l => /LEVELS.*Filter: 800 Hz.*Echo: 60%/.test(l))).toBe(true);
+  await pad("Drop").click();                                         // the Drop clears it and boosts the bass
+  await expect.poll(() => logs.some(l => l === "Preset: Drop"), { timeout: 5000 }).toBe(true);
+  await expect(pad("Breakdown")).not.toHaveClass(/on/);
+  await expect.poll(() => logs.some(l => /LEVELS.*Filter: OPEN.*Bass boost/.test(l))).toBe(true);
+  await page.keyboard.press("-");                                    // Reset: at once
+  await expect(pad("Drop")).not.toHaveClass(/on/);
+  const before = logs.length;
+  await page.evaluate(() => { window.shiftAt = performance.now() / 1000; });
+  await expect.poll(() => logs.slice(before).some(l => l === "Preset: Dub"), { timeout: 5000 }).toBe(true);
+  await expect.poll(() => logs.slice(before).some(l => /LEVELS.*Filter: 3200 Hz.*Echo: 90%/.test(l))).toBe(true);
+  await page.waitForTimeout(4000);
+  await expect(pad("Dub")).not.toHaveClass(/on/);                    // let go: off on the next beat
+  expect(logs.slice(before).some(l => /Siren|Record stop/.test(l))).toBe(false);   // not the pad's own effect, not a record stop
+  expect(errors).toEqual([]);
+});

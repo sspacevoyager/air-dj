@@ -123,3 +123,9 @@ p.keys { line-height: 2; }
 #syncDlg #syncInfo { color: var(--muted); font-size: 13px; margin-left: auto; }
 #syncDlg #syncAutoMsg { color: var(--muted); }
 #syncDlg input[type=range] { width: 100%; accent-color: var(--gold); }
+
+/* ---- presets */
+#presetPads { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+#presetPads button { padding: 10px 4px; font-size: 13px; touch-action: none; }
+#presetPads button.on { background: linear-gradient(#54e08a, #1c8a47); color: #04140a; }
+#presetPads button.wait { animation: blink .4s steps(2) infinite; color: var(--gold); }

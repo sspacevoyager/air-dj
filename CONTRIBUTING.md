@@ -52,6 +52,8 @@ CI runs both on every push and pull request (`.github/workflows/ci.yml`).
   assignment, pinch / pad / pistol / fist detection, One Euro smoothing): it only takes the tracker's points and
   returns states and events, so it can be replayed and tested without a camera. Gestures land in `sides.L` /
   `sides.R`; taps and shots come back as events.
+- **presets**: `js/presets.js` keeps the queue and timing (in beats, testable without sound); the app applies what
+  is in force on top of the hands' values every frame. Add a preset to `DEFAULT_PRESETS` there.
 - **gesture lab**: records takes of gestures with on-screen cues; `js/lab.js` replays and scores them, and turns
   them into lessons for `js/classifier.js`, a small neural network (distances between hand points in, pose out)
   trained in the browser. With a trained model switched on, the recognizer takes pads, fist and gun pose from it
