@@ -22,7 +22,8 @@ import { Muxer, StreamTarget } from "../vendor/mp4-muxer.mjs";
 import { openaiKey, loadSubs, cachedSubs, lineAt, wrap } from "./subtitles.js";
 import { store, fmtTime, clamp, norm } from "./util.js";
 import { createRecognizer, dist, PADS } from "./gestures.js";
-import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, TAKE_VERSION } from "./lab.js";
+import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, teach, classifyWith, TAKE_VERSION } from "./lab.js";
+import { validModel } from "./classifier.js";
 import { run as dbRun } from "./db.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
@@ -1266,8 +1267,18 @@ function toCanvas(p) {                       // mirrored, cover-cropped
   return [(1 - p.x) * video.videoWidth * crop.s - crop.x0, p.y * video.videoHeight * crop.s - crop.y0];
 }
 // Which hand is which, pinch, pads, fist and finger gun: gestures.js. What the pads and gestures do stays here.
+// "Teach my hand" (the gesture lab): a pose classifier and pinch ranges learned from the player's own takes, kept in
+// this browser. While it is switched on, the recognizer uses them in place of its built-in rules.
+let trained = null, trainedFn = null;            // { model, pinch, frames, checked }, and the model as a function
+function setTrained(t) {
+  trained = t && validModel(t.model) ? t : null;
+  trainedFn = trained && classifyWith(trained.model);
+}
+try { setTrained(JSON.parse(store.get("handdj.trained") || "null")); } catch { /* a broken entry: untrained */ }
+const trainedHow = () => trainedFn && $("labUse").checked ? { classify: trainedFn, pinch: trained.pinch } : null;
 const hands = createRecognizer({
   toCanvas, width: () => W,
+  classify: wl => trainedHow()?.classify(wl) ?? null, pinchRange: () => trainedHow()?.pinch ?? null,
   flipVote: +store.get("handdj.flipVote") || 0,
   onFlipVote: v => store.set("handdj.flipVote", String(v)),
 });
@@ -2088,7 +2099,7 @@ function labFinish() {
   const take = { id: `${Date.now()}-${gest.id}`, v: TAKE_VERSION, gesture: gest.id, at: new Date().toISOString(),
                  secs: plan.secs, cues: plan.cues, view: { vw: video.videoWidth, vh: video.videoHeight }, frames };
   labTakes.push(take);
-  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take))]))}`);
+  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take, trainedHow()))]))}`);
   dbRun("takes", "readwrite", s => s.put(take)).catch(err => {
     console.warn("lab:", err); status("Couldn't keep this take in the browser: export it before closing the tab.");
   });
@@ -2104,7 +2115,8 @@ function labUi() {
 }
 function renderLab() {
   const mark = { good: "✓", shaky: "~", poor: "✕" };
-  $("labTable").replaceChildren(...report(LAB_GESTURES, labTakes).map(({ g: gest, takes, summary }) => {
+  const rows = report(LAB_GESTURES, labTakes, trainedHow());
+  $("labTable").replaceChildren(...rows.map(({ g: gest, takes, summary }) => {
     const tr = document.createElement("tr"), name = document.createElement("td"), res = document.createElement("td");
     name.textContent = gest.name;
     res.textContent = summary ? `${mark[summary.grade]} ${describe(summary)}` : "–";
@@ -2116,7 +2128,35 @@ function renderLab() {
     return tr;
   }));
   $("labCount").textContent = labTakes.length ? `${labTakes.length} take${labTakes.length === 1 ? "" : "s"}` : "";
+  // trained or not, and how the built-in rules and the trained hand compare on these takes
+  $("labUse").disabled = !trained; $("labForget").hidden = !trained;
+  const good = list => `${list.filter(r => r.summary?.grade === "good").length}/${list.filter(r => r.summary).length}`;
+  $("labModel").textContent = !trained ? "Not trained. Record every gesture, then Teach my hand: it learns your own hands."
+    : `Trained on ${trained.frames} frames` + (trained.checked === null ? "" : `, right on ${Math.round(trained.checked * 100)}% of frames it hadn't seen`)
+      + (labTakes.length ? `. Good gestures: built-in ${good(trainedHow() ? report(LAB_GESTURES, labTakes) : rows)}, trained ${good(trainedHow() ? rows : report(LAB_GESTURES, labTakes, { classify: trainedFn, pinch: trained.pinch }))}.` : ".");
 }
+$("labUse").checked = !!trained && store.get("handdj.useTrained") !== "0";
+$("labUse").onchange = e => { store.set("handdj.useTrained", e.target.checked ? "1" : "0"); renderLab(); };
+$("labTeach").onclick = e => {
+  const b = e.currentTarget; b.blur(); b.disabled = true; b.textContent = "Learning...";
+  setTimeout(() => {                             // (after the button has repainted: training takes a second or two)
+    try {
+      const got = teach(LAB_GESTURES, labTakes);
+      if (got.missing) status(`Record these first: ${got.missing.join(", ")}.`);
+      else {
+        setTrained(got); $("labUse").checked = true;
+        store.set("handdj.trained", JSON.stringify(got)); store.set("handdj.useTrained", "1");
+        status("Learned your hands. Record new takes to see how it does.");
+        log(`Lab | trained on ${got.frames} frames` + (got.checked === null ? "" : `, ${Math.round(got.checked * 100)}% right on unseen frames`));
+      }
+    } catch (err) { console.error(err); status(`Couldn't learn from these takes: ${err.message}`); }
+    b.disabled = false; b.textContent = "Teach my hand"; renderLab();
+  }, 30);
+};
+$("labForget").onclick = () => {
+  if (!confirm("Forget what was learned about your hands? The takes stay.")) return;
+  setTrained(null); store.set("handdj.trained", ""); $("labUse").checked = false; renderLab();
+};
 function labDelete(which) {
   const gone = labTakes.filter(which);
   labTakes = labTakes.filter(t => !which(t));

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { serveApp, makeSong, startApp, collectLogs, useFakeHands, OPTIONAL } from "./helpers.js";
+import { GESTURES, takeOf, REACH } from "../unit/player.js";
 
 test("starts and plays with no errors and no missing files", async ({ page }, info) => {
   const { errors } = collectLogs(page);
@@ -153,5 +154,28 @@ test("gestures end to end: a scripted hand holds a pad, the effect comes on, and
   await expect(row).toContainText("caught 4/4");
   await page.reload();                                                // and it is kept in the browser
   await expect(page.locator("#labTable tr", { hasText: "Left thumb on middle (bass)" })).toContainText("caught 4/4");
+  expect(errors).toEqual([]);
+});
+
+test("teach my hand: a pad the built-in rules miss works live after training on imported takes", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  // a player whose thumb stops short of the fingertip: left thumb towards the middle finger, on and off every 2 s
+  await useFakeHands(page, `(t, { hand, POSES }) => [hand("L", t % 4 < 2 ? POSES.pad(12, ${REACH}) : POSES.open), hand("R")]`);
+  const file = info.outputPath("takes.json");
+  fs.writeFileSync(file, JSON.stringify({ takes: GESTURES.map(g => takeOf(g)) }));
+  await startApp(page, [makeSong(info.outputPath("song.wav"))]);
+  await page.waitForTimeout(5000);
+  expect(logs.some(l => /Bass boost/.test(l))).toBe(false);           // untrained: the gesture isn't seen
+  await page.click("#labWin summary");
+  await page.setInputFiles("#labImport", file);
+  await expect(page.locator("#labCount")).toHaveText("12 takes");
+  await page.click("#labTeach");
+  await expect(page.locator("#labModel")).toContainText(/Trained on \d+ frames, right on (9\d|100)% of frames it hadn't seen/, { timeout: 30_000 });
+  await expect(page.locator("#labUse")).toBeChecked();
+  await expect.poll(() => logs.some(l => /LEVELS.*Bass boost/.test(l)), { timeout: 10_000 }).toBe(true);   // trained: it is
+  await page.reload();                                                // what was learned is kept
+  await expect(page.locator("#labModel")).toContainText("Trained on");
+  await expect(page.locator("#labUse")).toBeChecked();
   expect(errors).toEqual([]);
 });

@@ -40,7 +40,7 @@ function worldPoints({ curl = {}, thumbOn = null, gap = 0.1 } = {}) {
 export const POSES = {
   open: { },
   pinch: gap => ({ thumbOn: 8, gap }),
-  pad: f => ({ curl: { [f]: 0.45 }, thumbOn: f, gap: 0.08 }),
+  pad: (f, gap = 0.08) => ({ curl: { [f]: 0.45 }, thumbOn: f, gap }),
   fist: { curl: { 8: 1, 12: 1, 16: 1, 20: 1 } },
   gun: { curl: { 12: 1, 16: 1, 20: 1 } },
   gunPulled: { curl: { 8: 0.8, 12: 1, 16: 1, 20: 1 } },
@@ -48,10 +48,13 @@ export const POSES = {
 
 // One tracked hand as the recognizer takes it: { lm, wl, label, score }. side "L" / "R" is the player's hand; at is
 // where its wrist sits in the (unmirrored) camera picture, 0..1. The tracker calls the player's right hand "Left".
-export function hand(side, pose = POSES.open, at = null) {
+// shake: metres of random jitter on every point (a real tracker is never perfectly still).
+let seed = 7;
+const noise = () => { let v = 0; for (let i = 0; i < 4; i++) { seed = (seed * 1664525 + 1013904223) >>> 0; v += seed / 2 ** 32 - 0.5; } return v; };
+export function hand(side, pose = POSES.open, at = null, shake = 0) {
   const mirror = side === "L" ? -1 : 1;
   const [cx, cy] = at || (side === "R" ? [0.3, 0.7] : [0.7, 0.7]);
-  const world = worldPoints(pose).map(([x, y, z]) => ({ x: x * mirror, y, z }));
+  const world = worldPoints(pose).map(([x, y, z]) => ({ x: x * mirror + shake * noise(), y: y + shake * noise(), z: z + shake * noise() }));
   const SY = 1.8, SX = SY * 720 / 1280;          // metres -> fraction of a 1280x720 picture
   return {
     wl: world, lm: world.map(p => ({ x: cx + p.x * SX, y: cy + p.y * SY, z: p.z })),

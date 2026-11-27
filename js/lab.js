@@ -6,6 +6,7 @@
 // (scripts/gesture-report.js).
 
 import { createRecognizer, PAD_FINGERS, PADS, isHoldPad } from "./gestures.js";
+import { CLASSES, features, train, predict, accuracy } from "./classifier.js";
 
 export const TAKE_VERSION = 1;
 const REACT = 0.6;                               // s after a cue changes that aren't judged: the player's reaction time
@@ -63,14 +64,16 @@ export function cueAt(g, { cues, secs }, t) {
 
 // ---------------------------------------------------------------- replay
 const points = flat => flat.map(([x, y, z]) => ({ x, y, z }));
-// Run a take through a fresh recognizer. Returns one entry per frame: { t, L, R (pose words), fists, n: { L, R }
-// (pinch values, null when the hand is away), events }.
-export function replay(take, isHold = isHoldPad) {
-  const { vw, vh } = take.view;
-  const r = createRecognizer({ toCanvas: p => [(1 - p.x) * vw, p.y * vh], width: () => vw, isHold });
+const recognizerFor = (take, how) => createRecognizer({ toCanvas: p => [(1 - p.x) * take.view.vw, p.y * take.view.vh],
+  width: () => take.view.vw, isHold: how?.isHold || isHoldPad, classify: how?.classify || null, pinchRange: () => how?.pinch || null });
+const seenIn = f => f.hands.map(h => ({ lm: points(h.lm), wl: h.wl && points(h.wl), label: h.label, score: h.score }));
+// Run a take through a fresh recognizer. how: { isHold, classify, pinch } as createRecognizer takes them (a trained
+// model's classify and pinch ranges, or nothing for the built-in rules). Returns one entry per frame:
+// { t, L, R (pose words), fists, n: { L, R } (pinch values, null when the hand is away), events }.
+export function replay(take, how) {
+  const r = recognizerFor(take, how);
   return take.frames.map(f => {
-    const seen = f.hands.map(h => ({ lm: points(h.lm), wl: h.wl && points(h.wl), label: h.label, score: h.score }));
-    const { events } = r.update(seen, f.t);
+    const { events } = r.update(seenIn(f), f.t);
     const n = k => r.alive(k, f.t)?.n ?? null;
     return { t: f.t, L: r.pose("L", f.t), R: r.pose("R", f.t), fists: r.fists(f.t), n: { L: n("L"), R: n("R") }, events };
   });
@@ -185,10 +188,10 @@ export function describe(s) {
 }
 
 // Score a set of takes: [{ g, takes, results, summary }] for every gesture in the catalogue.
-export function report(gestures, takes, isHold = isHoldPad) {
+export function report(gestures, takes, how) {
   return gestures.map(g => {
     const mine = takes.filter(t => t.gesture === g.id);
-    const results = mine.map(t => scoreTake(g, t, replay(t, isHold)));
+    const results = mine.map(t => scoreTake(g, t, replay(t, how)));
     return { g, takes: mine, results, summary: summarize(g, results) };
   });
 }
@@ -206,3 +209,68 @@ export function validTake(t) {
     && Array.isArray(t.frames) && t.frames.every(f => Number.isFinite(f?.t) && Array.isArray(f.hands)
       && f.hands.every(h => triples(h?.lm) && (h.wl === null || triples(h.wl))));
 }
+
+// ---------------------------------------------------------------- teaching
+// Takes as lessons for the pose classifier (classifier.js): the cues say what each hand was doing when.
+// Returns { train, check }: samples { x, y }; the last quarter of every take is kept back to check the model on
+// frames it never saw. Tap takes are left out (a tap is too short to label by its cue).
+const KEEP_BACK = 0.75, PER_CLASS = 700;
+export function trainingSet(gestures, takes) {
+  const out = { train: [], check: [] };
+  for (const take of takes) {
+    const g = gestures.find(x => x.id === take.gesture);
+    if (!g || (g.kind === "tap" && !g.shot)) continue;
+    const r = recognizerFor(take), first = take.cues[0]?.from ?? 0;
+    const inOn = t => take.cues.some(c => t >= c.from + REACT && t < c.to);
+    const inOff = t => (t > 0.5 && t < first - 0.2) || take.cues.some((c, i) => t >= c.to + REACT && t < (take.cues[i + 1]?.from ?? take.secs));
+    for (const f of take.frames) {
+      const got = r.update(seenIn(f), f.t), alone = f.hands.length === 1;
+      for (const k of ["L", "R"]) {
+        const h = got[k];
+        if (!h?.wl) continue;
+        let label = "free";
+        if (g.shot) label = f.t < first ? null : k === "R" || alone ? "gun" : "free";
+        else if (g.kind === "hold" && (g.fists || k === g.side)) label = inOn(f.t) ? (g.fists ? "fist" : "pad" + g.finger) : inOff(f.t) ? "free" : null;
+        if (label) out[f.t > KEEP_BACK * take.secs ? "check" : "train"].push({ x: features(h.wl), y: CLASSES.indexOf(label) });
+      }
+    }
+  }
+  // no more than PER_CLASS lessons per pose, evenly picked: training stays quick and no pose drowns the others
+  out.train = CLASSES.flatMap((_, c) => {
+    const mine = out.train.filter(s => s.y === c), step = Math.max(1, mine.length / PER_CLASS);
+    return [...Array(Math.min(mine.length, PER_CLASS))].map((__, i) => mine[Math.floor(i * step)]);
+  });
+  return out;
+}
+
+// This player's own pinch range per hand, from their "pinching only" takes: { L: [closed, open], R: [...] }, a hand
+// missing when it wasn't seen enough or the numbers look wrong.
+export function pinchRanges(takes) {
+  const gaps = { L: [], R: [] };
+  for (const take of takes.filter(t => t.gesture === "pinch")) {
+    const r = recognizerFor(take);
+    for (const f of take.frames) { const got = r.update(seenIn(f), f.t); for (const k of ["L", "R"]) if (got[k]) gaps[k].push(got[k].tipGap[8]); }
+  }
+  const out = {};
+  for (const k of ["L", "R"]) {
+    const a = gaps[k].sort((x, y) => x - y);
+    if (a.length < 60) continue;
+    const closed = a[Math.floor(a.length * 0.03)] + 0.03, open = a[Math.floor(a.length * 0.97)] - 0.05;
+    if (closed > 0.05 && closed < 0.7 && open > 0.7 && open < 2 && open - closed > 0.4) out[k] = [closed, open];
+  }
+  return out;
+}
+
+const NEEDS = { free: "Nothing: open hands moving", pad12: "a thumb on middle take", pad16: "a thumb on ring take",
+  pad20: "Right thumb on pinky", fist: "Two fists", gun: "Finger gun shot" };
+// Learn this player's hands from their takes. Returns { missing: [what to record first] } when a pose has no
+// lessons yet, else { model, pinch, frames (lessons used), checked (share right on the kept-back frames, or null) }.
+export function teach(gestures, takes) {
+  const set = trainingSet(gestures, takes);
+  const missing = CLASSES.filter((_, c) => set.train.filter(s => s.y === c).length < 20).map(c => NEEDS[c]);
+  if (missing.length) return { missing };
+  const model = train(set.train);
+  return { model, pinch: pinchRanges(takes), frames: set.train.length, checked: accuracy(model, set.check) };
+}
+// a trained model as the recognizer's classify()
+export const classifyWith = model => wl => predict(model, features(wl));

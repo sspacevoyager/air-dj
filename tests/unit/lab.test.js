@@ -19,7 +19,7 @@ function makeTake(g, hands, { react = 0.3 } = {}) {
   }
   return { gesture: g.id, secs, cues, view: { vw: 1280, vh: 720 }, frames };
 }
-const score = (g, take) => scoreTake(g, take, replay(take, isHold));
+const score = (g, take) => scoreTake(g, take, replay(take, { isHold }));
 
 test("catalogue: every pad of both hands, fists, the gun, and the quiet takes", () => {
   assert.deepEqual(GESTURES.map(g => `${g.id}:${g.kind}`), ["rest:none", "pinch:none", "L12:hold", "L16:hold", "L20:tap",
@@ -107,9 +107,10 @@ test("steady pinch: wobble is the range the value moved over", () => {
 
 test("hand out of the picture is reported, and report() covers every gesture", () => {
   const g = G("L12"), take = makeTake(g, (t, on) => t > 10 ? [] : [hand("L", on ? POSES.pad(12) : POSES.open)]);
-  const rows = report(GESTURES, [take], isHold), row = rows.find(x => x.g.id === "L12");
+  const rows = report(GESTURES, [take], { isHold }), row = rows.find(x => x.g.id === "L12");
   assert.equal(rows.length, GESTURES.length);
   assert.ok(row.summary.seen < 0.6);
   assert.match(describe(row.summary), /hand lost \d+%/);
   assert.equal(describe(rows[0].summary), "no takes yet");
+  assert.equal(report(GESTURES, [take], null).length, GESTURES.length, "null = the built-in rules");
 });

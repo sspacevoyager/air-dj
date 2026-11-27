@@ -51,6 +51,10 @@ and follow the cues on the video. The table then shows, per gesture, how often i
 how late it was and what fired by mistake. Only hand points are kept, never pictures. **Export** saves the takes as
 a file; `npm run gestures` scores exported files from the terminal (see `CONTRIBUTING.md`).
 
+**Teach my hand** then learns your own hands from those takes, in a second, on your computer: a small neural
+network for the poses and your personal pinch range. The line under the button compares it with the built-in rules;
+untick "Use my trained hand" to go back.
+
 ## Your own pictures and sounds
 
 The repo ships none: the app synthesizes its siren and gunshot and uses flat colours as wallpapers. To use your own,

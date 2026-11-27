@@ -108,6 +108,12 @@
       </div>
       <table class="help" id="labTable"></table>
       <div class="row">
+        <button id="labTeach" class="primary" title="Learns your hands from the takes above, in a second or two, on this computer">Teach my hand</button>
+        <button id="labForget" hidden>Forget</button>
+      </div>
+      <label class="check"><input type="checkbox" id="labUse" disabled> Use my trained hand</label>
+      <p id="labModel"></p>
+      <div class="row">
         <button id="labExport" title="Save all takes as a file">Export</button>
         <label class="btn" title="Add takes from an exported file">Import<input id="labImport" type="file" accept="application/json,.json" hidden></label>
         <button id="labClear">Clear</button>
