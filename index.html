@@ -97,6 +97,22 @@
          <kbd>4</kbd> pistol <kbd>6</kbd> jungle <kbd>B</kbd> roll <kbd>C</kbd> crush <kbd>H</kbd> octaves <kbd>S</kbd> siren
          <kbd>T</kbd> stop <kbd>X</kbd> throw <kbd>E</kbd> eyes</p>
     </details>
+
+    <details class="win" id="labWin">
+      <summary class="bar"><span>GESTURE LAB</span><span id="labCount"></span></summary>
+      <p>Measures how well your gestures are recognised. Follow the cue on the video. Only hand points are kept, no pictures.</p>
+      <label class="field">Gesture <select id="labGesture" aria-label="Gesture to record"></select></label>
+      <div class="row">
+        <button id="labRec" disabled>● Record take</button>
+        <button id="labAll" disabled title="Records one take of every gesture, one after another (about 4 minutes)">All in a row</button>
+      </div>
+      <table class="help" id="labTable"></table>
+      <div class="row">
+        <button id="labExport" title="Save all takes as a file">Export</button>
+        <label class="btn" title="Add takes from an exported file">Import<input id="labImport" type="file" accept="application/json,.json" hidden></label>
+        <button id="labClear">Clear</button>
+      </div>
+    </details>
   </div>
 </div>
 <video id="v" playsinline muted></video>

@@ -10,15 +10,20 @@
 //   hands           hand tracking (MediaPipe), pinch / pad / pistol / fist detection, smoothing
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
+//   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
 //   recording       takes: WebCodecs video + raw sound stems, the sync preview, MP4 export
-// Other files: subtitles.js (Whisper + translation), library.js (songs kept in the browser), demo.js (the demo
-// song), media.js (your own pictures and sounds), util.js (shared helpers), gun3d.js (the 3D pistol), worklets/
-// (audio processors).
+// Other files: gestures.js (recognising pinch, pads, fist, finger gun), lab.js (scoring recorded gestures),
+// subtitles.js (Whisper + translation), library.js and db.js (songs and takes kept in the browser), demo.js (the
+// demo song), media.js (your own pictures and sounds), util.js (shared helpers), gun3d.js (the 3D pistol),
+// worklets/ (audio processors).
 
 import { FilesetResolver, HandLandmarker, FaceDetector } from "../vendor/vision_bundle.mjs";
 import { Muxer, StreamTarget } from "../vendor/mp4-muxer.mjs";
 import { openaiKey, loadSubs, cachedSubs, lineAt, wrap } from "./subtitles.js";
-import { store, fmtTime } from "./util.js";
+import { store, fmtTime, clamp, norm } from "./util.js";
+import { createRecognizer, dist, PADS } from "./gestures.js";
+import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, TAKE_VERSION } from "./lab.js";
+import { run as dbRun } from "./db.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -63,26 +68,12 @@ const LOWPASS_STEPS = [400, 800, 1600, 3200, 6400, 16000];   // last = wide open
 const FILTER_OPEN = LOWPASS_STEPS.length - 1;
 const FILTER_GLIDE = 0.06;                                    // s time constant for sliding between filter steps
 const VOL_MAX = 7, VOL_DEFAULT = 5;                             // above ~7 the soft clipper starts to distort
-const PINCH_CLOSED = 0.3, PINCH_OPEN = 1.4;    // 3D thumb-index gap / 3D palm length (wrist -> middle knuckle)
-const PINCH_CURVE = 1.3;                       // >1: values fall off faster as fingers close (1 = linear)
-const R_PINCH_OPEN = 1.1;                      // right hand (filter): fully open sooner, steps evenly spread (no curve)
 const R_STEP_HYST = 0.15;                      // right hand: fraction of a step past its edge to switch (less sticky)
-const PINCH_SMOOTH = [0.6, 0.8];               // pinch smoothing (both hands): OneEuro minCutoff, beta (lower = calmer, slower)
-const FREEZE_TIME = 0.15;                      // s the pinch values hold still after a gesture that moves the fingers
-const DEADBAND = 0.025;                        // ignore pinch wobble smaller than this (fraction of full range)
-const LOST_GRACE = 0.25;                       // s to keep a hand alive through missed detections
 const HANDS_NEAR = 0.12, HANDS_FAR = 0.80;     // hand distance / frame width
 const ECHO_LOW = 0.5, ECHO_HIGH = 0.12;        // hand height (fraction of camera area): no echo below LOW, full at HIGH
-const PAD_ON = 0.28, PAD_OFF = 0.45;           // thumb-to-fingertip gap / palm length to hit / release a pad
-// ring + pinky are harder to touch tip-to-tip (and the thumb hides their tips from the camera): looser per finger
-const PAD_ON_F = { 12: PAD_ON, 16: 0.36, 20: 0.36 }, PAD_OFF_F = { 12: PAD_OFF, 16: 0.52, 20: 0.52 };
-const PAD_CLEAR = 0.75;                        // a pad fires only when the thumb is clearly nearer it than the others
-const PAD_SWITCH = 0.2;                        // s after a hold pad starts in which a clearly nearer finger takes over
 // pistol: a shot, then the gun being cocked right after it (your recordings from assets/local, else a synth shot)
 const PISTOL_COCK_AT = 0.25;                    // s after the shot that the cock starts (its click lands ~0.15 s later)
 const PISTOL_SHOT_LEVEL = 1.0, PISTOL_COCK_LEVEL = 0.9;
-const PADS = { L: { 12: "BASS", 16: "CRUSH", 20: "HI-HAT" }, R: { 12: "ROLL", 16: "OCTAVES", 20: "SIREN" } };
-const HOLD_PADS = new Set(["BASS", "CRUSH", "ROLL", "OCTAVES", "SIREN"]);
 // Bass boost (left thumb held on the middle finger): a low shelf for weight, a punch around the kick's fundamental,
 // a cut in the low mids so the bass stands apart instead of turning to mud, and GRIT: the bass band alone driven into
 // saturation and mixed back in. Its overtones (100-900 Hz) are what laptop and phone speakers can actually play, so the
@@ -134,7 +125,7 @@ const THROW_BOOST = 1.5, THROW_MIN = 1800;         // the window leaves faster t
 const THROW_GRAVITY = 2600, THROW_SPIN = 10;       // px/s² pulling it down; most rad/s of spin
 // Record stop (both hands in fists, held): the song slows to a stop like a turntable, pitch falling with it, stays
 // stopped while held, and spins back up when the hands open. A fist = all four fingertips curled back to the palm.
-const BRAKE_TIME = 0.9, SPINUP_TIME = 0.3, FIST_FRAMES = 4;   // s to stop; s to get back to speed; frames to confirm
+const BRAKE_TIME = 0.9, SPINUP_TIME = 0.3;       // s to stop; s to get back to speed
 // Beat roll (right thumb held on the middle fingertip): the song repeats a slice of itself, and the slice gets
 // shorter every ROLL_BEATS_PER_STEP beats you keep holding, so the repeats speed up into a build. Let go: the song
 // drops back in exactly where it would have been (it kept playing silently underneath).
@@ -146,23 +137,10 @@ const ROLL_FADE = 0.006;                       // s crossfade in/out of the roll
 // high = 4-BIT; letting go turns it off.
 const CRUSH_STEPS = [{ name: "OFF", bits: 16, rate: 192000 }, { name: "8-BIT", bits: 8, rate: 16000 },
                      { name: "6-BIT", bits: 6, rate: 8000 }, { name: "4-BIT", bits: 4, rate: 5000 }];
-// Finger pistol (right hand; or whichever hand is alone on screen): make a finger gun (index out, the other fingers folded), then pull the trigger:
-// bend the index down, or snap it onto the folded middle finger. Measured against the palm, so distance to the camera
-// doesn't matter. The grip is forgiving: the middle finger must be folded and one of ring / pinky too, the other only
-// loosely, and the thumb can be up or resting on the middle finger. The trigger has to stay pulled for PISTOL_FRAMES
-// frames, and the index has to straighten again before the next shot. PISTOL_COOLDOWN covers the cock.
-const PISTOL_ON = 0.38, PISTOL_OFF = 0.55;         // index-tip-to-middle-finger gap (/ palm) that fires / re-arms
-const PISTOL_BENT = 1.3;                           // index tip-to-wrist / knuckle-to-wrist below this = trigger pulled
-const PISTOL_OUT = 1.4;                            // ... above this = index pointing out (straight is ~1.9)
-const PISTOL_CURL = 1.05, PISTOL_CURL_LOOSE = 1.25;   // folded = tip nearer the wrist than its middle joint (x slack)
-const PISTOL_FRAMES = 2, PISTOL_COOLDOWN = 0.75;
-const PISTOL_PAD_CLEAR = 0.38;                   // thumb this far from the ring / pinky tips: not a pad touch, so it can be a gun
-const PISTOL_ARM = 0.9;                          // s the gun stays armed after the pose was last seen (the shot bends the index)
+// (the finger pistol's and the pads' recognition settings are in gestures.js)
 
 const $ = id => document.getElementById(id);
 const canvas = $("c"), g = canvas.getContext("2d"), video = $("v");
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
-const norm = (x, lo, hi) => clamp((x - lo) / (hi - lo), 0, 1);
 const status = s => { $("status").textContent = s; };
 
 // ---------------------------------------------------------------- terminal
@@ -1287,174 +1265,13 @@ let crop = { s: 1, x0: 0, y0: 0 };
 function toCanvas(p) {                       // mirrored, cover-cropped
   return [(1 - p.x) * video.videoWidth * crop.s - crop.x0, p.y * video.videoHeight * crop.s - crop.y0];
 }
-const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
-
-const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-
-// Pinch uses MediaPipe's metric 3D world landmarks: independent of distance to camera,
-// unaffected by the hand tilting toward the lens, and still valid when the wrist is cropped off.
-function handInfo(lm, wl, hd) {
-  const thumb = toCanvas(lm[4]), index = toCanvas(lm[8]), palm = toCanvas(lm[9]);
-  const size = Math.max(dist(toCanvas(lm[5]), toCanvas(lm[17])), dist(toCanvas(lm[0]), palm)) + 1e-6;  // on-screen hand size
-  const palmLen = wl ? d3(wl[0], wl[9]) + 1e-6 : 0;
-  const gap = f => wl ? d3(wl[4], wl[f]) / palmLen : dist(thumb, toCanvas(lm[f])) / size;   // thumb tip to fingertip f
-  const tipGap = { 8: gap(8), 12: gap(12), 16: gap(16), 20: gap(20) };
-  const tips = { 12: toCanvas(lm[12]), 16: toCanvas(lm[16]), 20: toCanvas(lm[20]) };
-  // finger pistol grip: middle folded, ring or pinky folded and the other at least loosely (a fingertip nearer the
-  // wrist than its middle joint, with some slack: real finger guns rarely clench every finger)
-  const D = wl ? (i, j) => d3(wl[i], wl[j]) : (i, j) => dist(toCanvas(lm[i]), toCanvas(lm[j]));
-  const fold = (tip, pip, slack) => D(0, tip) < slack * D(0, pip);
-  const curled = fold(12, 10, PISTOL_CURL) && fold(16, 14, PISTOL_CURL_LOOSE) && fold(20, 18, PISTOL_CURL_LOOSE)
-              && (fold(16, 14, PISTOL_CURL) || fold(20, 18, PISTOL_CURL));
-  const reach = D(0, 8) / D(0, 5);               // index tip to wrist / index knuckle to wrist: ~1.9 straight, ~1.1 bent
-  const indexOut = reach > PISTOL_OUT && D(0, 8) > 1.05 * D(0, 6);
-  // the pose: grip + index out, and the thumb not on the ring / pinky tip (those are drum pads with the others folded)
-  const pistol = curled && indexOut && Math.min(tipGap[16], tipGap[20]) > PISTOL_PAD_CLEAR;
-  // trigger: index tip onto the folded middle finger (gap relative to the palm), or the index bent down
-  const unit = wl ? palmLen : size;
-  const trig = Math.min(D(8, 10), D(8, 11), D(8, 12)) / unit;
-  const pulled = trig < PISTOL_ON || reach < PISTOL_BENT;
-  // fist: every fingertip curled back to the palm (closer to the wrist than its own knuckle). A closed pinch doesn't
-  // count: the index points forward, so its tip stays well past the knuckle.
-  const fist = [8, 12, 16, 20].every(f => D(0, f) < 1.1 * D(0, f - 3));
-  return { thumb, index, palm, size, tipGap, tips, curled, pistol, trig, pulled, indexOut, fist, label: hd?.[0]?.categoryName, labelScore: hd?.[0]?.score ?? 0 };
-}
-
-// One Euro filter: heavy smoothing when still (kills jitter), light when moving fast (no lag).
-class OneEuro {
-  constructor(minCutoff, beta, dCutoff = 1) { Object.assign(this, { minCutoff, beta, dCutoff, x: null, dx: null, t: 0 }); }
-  filter(v, t) {
-    const arr = Array.isArray(v) ? v : [v];
-    if (this.x === null) { this.x = arr.slice(); this.dx = arr.map(() => 0); this.t = t; return v; }
-    const dt = Math.max(1e-3, t - this.t); this.t = t;
-    const alpha = fc => 1 / (1 + 1 / (2 * Math.PI * fc * dt));
-    const ad = alpha(this.dCutoff);
-    arr.forEach((a, i) => { this.dx[i] += ad * ((a - this.x[i]) / dt - this.dx[i]); });
-    const ax = alpha(this.minCutoff + this.beta * Math.hypot(...this.dx));
-    arr.forEach((a, i) => { this.x[i] += ax * (a - this.x[i]); });
-    return Array.isArray(v) ? this.x.slice() : this.x[0];
-  }
-}
-const makeFilters = () => ({ thumb: new OneEuro(1.5, 0.007), index: new OneEuro(1.5, 0.007),
-                            palm: new OneEuro(1.5, 0.007), size: new OneEuro(1, 0),
-                            n: new OneEuro(...PINCH_SMOOTH) });
-// the right hand (pitch) has its own, more sensitive range: fully open at a gap people actually reach, and evenly spread,
-// so each filter step takes the same small change in thumb-to-index distance
-const pinchValue = (k, gap) => k === "R" ? norm(gap, PINCH_CLOSED, R_PINCH_OPEN)
-                                         : norm(gap, PINCH_CLOSED, PINCH_OPEN) ** PINCH_CURVE;
-
-const sides = { L: { hand: null, seen: -1, f: null }, R: { hand: null, seen: -1, f: null } };
-const alive = (k, now) => sides[k].hand && now - sides[k].seen < LOST_GRACE ? sides[k].hand : null;
-
-// MediaPipe's handedness label assumes a mirrored image; our detector input isn't, so by default its "Left" is
-// the user's right hand. Learn the actual mapping whenever both hands are on screen (positions are unambiguous then),
-// and remember it between sessions so a camera that already mirrors gets fixed for good.
-let flipVote = 0;                              // >0: "Left" label = user's right hand
-flipVote = +store.get("handdj.flipVote") || 0;
-const sideFromLabel = l => (l === "Left") === (flipVote >= 0) ? "R" : "L";
-
-// A lone hand's side is a running vote, not a per-frame guess: the handedness label wobbles when the hand turns
-// sideways or shows its back (common mid-pinch), so one bad frame must never flip speed <-> pitch.
-// Evidence: handedness label (weighted by confidence) + a small nudge from which half of the screen the hand is in.
-// Range -1 (right) .. +1 (left). The vote is a true running mean for the first SIDE_WINDOW frames (so early noise
-// averages out instead of locking in), then a slow moving average; the side flips only past a small hysteresis.
-const SIDE_WINDOW = 25, SIDE_HYST = 0.1;
-const lone = { side: null, ev: 0, n: 0 };
-function frameEvidence(h) {
-  let e = 0;
-  if (h.label) e += (sideFromLabel(h.label) === "L" ? 1 : -1) * clamp((h.labelScore - 0.5) * 2, 0, 1);
-  e += 0.3 * clamp((W / 2 - h.palm[0]) / (W / 2), -1, 1);    // left half of the (mirrored) screen leans "left hand"
-  return clamp(e, -1, 1);
-}
-
-// Decide which detected hand is left/right. Two hands: by screen position. One hand: continue its existing track,
-// otherwise start a new vote from this frame's evidence.
-// two readings close enough (within 2.5 hand sizes) to be the same hand
-const sameHand = (a, b) => dist(a.palm, b.palm) < 2.5 * Math.max(a.size, b.size);
-function assignSides(raw, now) {
-  if (raw.length >= 2) {
-    raw.sort((p, q) => p.palm[0] - q.palm[0]);
-    const a = raw[0], b = raw[raw.length - 1];
-    if (a.label && b.label && a.label !== b.label) {
-      const was = flipVote;
-      flipVote = clamp(flipVote + (a.label === "Right" ? 1 : -1), -30, 30);
-      if (flipVote !== was) store.set("handdj.flipVote", String(flipVote));   // only when it changed
-    }
-    lone.side = null;
-    return { L: a, R: b };
-  }
-  if (!raw.length) { lone.side = null; return {}; }
-  const h = raw[0], pl = alive("L", now), pr = alive("R", now), e = frameEvidence(h);
-  const near = p => p && sameHand(p, h);
-  // which existing track (if any) is this hand?
-  const cont = near(pl) && near(pr) ? (dist(pl.palm, h.palm) <= dist(pr.palm, h.palm) ? "L" : "R")
-             : near(pl) ? "L" : near(pr) ? "R" : null;
-  if (cont && lone.side === cont) {                                          // same lone hand: keep voting
-    lone.n++; lone.ev += (e - lone.ev) / Math.min(lone.n, SIDE_WINDOW);
-  } else if (cont) { lone.side = cont; lone.ev = cont === "L" ? 0.6 : -0.6; lone.n = SIDE_WINDOW; }   // other hand just left: trust the 2-hand split
-  else { lone.side = e >= 0 ? "L" : "R"; lone.ev = e; lone.n = 1; }          // brand-new hand
-  const thr = lone.n < 5 ? 0 : SIDE_HYST;
-  if (lone.side === "L" && lone.ev < -thr) lone.side = "R";
-  else if (lone.side === "R" && lone.ev > thr) lone.side = "L";
-  const k = lone.side, other = k === "L" ? "R" : "L", o = sides[other].hand;
-  if (o && sameHand(o, h)) sides[other].hand = null;   // no ghost of it on the other side
-  return { [k]: h };
-}
-
-function updateSide(k, h, now) {
-  if (!h) return;
-  const s = sides[k];
-  if (!s.f || now - s.seen > LOST_GRACE) { s.f = makeFilters(); s.pad = null; s.held = undefined; s.fistN = 0; s.freeze = 0; }   // a returning hand starts fresh
-  // finger pistol (right hand only): armed while the finger-gun pose is held (and a grace period, since pulling the
-  // trigger bends the index out of the pose). Fires when the trigger is pulled (index bent down or onto the middle
-  // finger); noise can't fire it because the pull has to last PISTOL_FRAMES frames, the other fingers must stay folded,
-  // and the index must straighten again (past PISTOL_OFF) before the next shot.
-  // With both hands on screen only the right one shoots. A hand alone on screen always can: which side a lone hand
-  // is gets guessed from the tracker's handedness label, and that label is unreliable for a finger gun (the hand is
-  // turned sideways), so a lone right hand is often taken for the left.
-  const gunHand = k === "R" || lone.side === k;
-  const ps = s.pistol ||= { armedUntil: 0, last: 0, low: 0, cocked: false };
-  if (gunHand && h.pistol) { ps.armedUntil = now + PISTOL_ARM; if (h.trig > PISTOL_OFF) ps.cocked = true; }
-  const armed = gunHand && now < ps.armedUntil && h.curled;
-  ps.low = armed && h.pulled ? ps.low + 1 : 0;
-  if (armed && ps.cocked && ps.low >= PISTOL_FRAMES && now - ps.last > PISTOL_COOLDOWN) {
-    ps.cocked = false; ps.last = now; shootPistol(k, h);
-  }
-  if (armed) s.freeze = now + FREEZE_TIME;            // the trigger pull moves the index: don't let it shift key/pitch
-
-  // drum pads: thumb touching middle/ring/pinky tip (and clearly closer to it than to the index tip)
-  const pads = Object.keys(PADS[k]).map(Number);
-  if (s.pad && h.tipGap[s.pad] > PAD_OFF_F[s.pad]) s.pad = null;
-  // the thumb has to be clearly nearer this fingertip than the other pad fingertips: on its way to the ring finger it
-  // brushes past the middle one, and that must not count as a middle-finger hit
-  const clearest = f => pads.every(o => o === f || h.tipGap[f] < PAD_CLEAR * h.tipGap[o]);
-  if (s.pad && HOLD_PADS.has(PADS[k][s.pad]) && now - s.padT < PAD_SWITCH) {   // a hold that just started: if the
-    const better = pads.find(f => f !== s.pad && h.tipGap[f] < PAD_ON_F[f] && clearest(f));   // thumb slid on to another
-    if (better) { s.pad = better; s.padT = now; if (!HOLD_PADS.has(PADS[k][better])) firePad(k, better, h.tips[better]); }
-  }
-  s.fistN = h.fist ? (s.fistN || 0) + 1 : 0;
-  if (h.fist) s.freeze = now + FREEZE_TIME;            // a fist moves every finger: hold key / filter / crush still
-  if (!s.pad && !armed && !h.fist) {
-    const hit = pads.filter(f => h.tipGap[f] < PAD_ON_F[f] && h.tipGap[8] > 1.8 * h.tipGap[f] && clearest(f))
-                    .sort((a, b) => h.tipGap[a] - h.tipGap[b])[0];
-    if (hit) { s.pad = hit; s.padT = now; if (!HOLD_PADS.has(PADS[k][hit])) firePad(k, hit, h.tips[hit]); }   // holds: see frame()
-  }
-  // hold speed/pitch steady while the thumb is reaching for a pad, so drumming doesn't wreck the mix
-  if (s.pad || pads.some(f => h.tipGap[f] < 0.6 && h.tipGap[8] > 1.5 * h.tipGap[f])) s.freeze = now + FREEZE_TIME;
-  const frozen = s.hand && now < (s.freeze || 0);
-
-  // backlash deadband: the value only moves once the pinch has moved more than DEADBAND, then follows without a jump
-  const fn = clamp(s.f.n.filter(pinchValue(k, h.tipGap[8]), now), 0, 1);
-  if (s.held === undefined || !s.hand) s.held = fn;
-  else if (Math.abs(fn - s.held) > DEADBAND) s.held = fn - Math.sign(fn - s.held) * DEADBAND;
-  if (fn <= 0.005 || fn >= 0.995) s.held = fn;                     // still reach the very ends
-  const thumb = s.f.thumb.filter(h.thumb, now), index = s.f.index.filter(h.index, now);
-  s.hand = { thumb, index, palm: s.f.palm.filter(h.palm, now), size: s.f.size.filter(h.size, now),
-             n: frozen ? s.hand.n : s.held,
-             tips: h.tips, gaps: h.tipGap, pad: s.pad, side: k,
-             mid: [(thumb[0] + index[0]) / 2, (thumb[1] + index[1]) / 2] };
-  s.seen = now;
-}
+// Which hand is which, pinch, pads, fist and finger gun: gestures.js. What the pads and gestures do stays here.
+const hands = createRecognizer({
+  toCanvas, width: () => W,
+  flipVote: +store.get("handdj.flipVote") || 0,
+  onFlipVote: v => store.set("handdj.flipVote", String(v)),
+});
+const { sides, alive } = hands;
 
 // ---------------------------------------------------------------- drawing
 
@@ -1982,14 +1799,12 @@ function frame(nowMs) {
     lastVideoTime = video.currentTime; lastTrackMs = nowMs; perf.tracks++;
     const res = landmarker.detectForVideo(video, nowMs);
     if (scene === "me" || laserOn) updateFace(nowMs);
-    const raw = [];
-    res.landmarks.forEach((lm, i) => {
-      const h = handInfo(lm, res.worldLandmarks?.[i], res.handedness?.[i]);
-      if (raw.every(o => dist(h.palm, o.palm) > 0.6 * Math.max(h.size, o.size))) raw.push(h);  // drop duplicates
-    });
-    const { L, R } = assignSides(raw, now);
+    const seen = res.landmarks.map((lm, i) => ({ lm, wl: res.worldLandmarks?.[i],
+      label: res.handedness?.[i]?.[0]?.categoryName, score: res.handedness?.[i]?.[0]?.score }));
+    const { L, R, events } = hands.update(seen, now);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
-    updateSide("L", L, now); updateSide("R", R, now);
+    for (const e of events) { if (e.type === "shot") shootPistol(e.side, e.hand); else firePad(e.side, e.finger, e.pos); }
+    labFrame(seen, now);
   }
   const left = alive("L", now), right = alive("R", now);
 
@@ -2014,7 +1829,7 @@ function frame(nowMs) {
   state.octOn = octY !== null && !!oct;
   if (octY !== null) state.oct = pickStep(norm(octY, HOLD_LOW, HOLD_HIGH), state.oct, OCT_STEPS.length, HOLD_HYST);
   // record stop: both hands in fists for FIST_FRAMES frames (or T held)
-  const fists = keyBrake || (!!left && !!right && sides.L.fistN >= FIST_FRAMES && sides.R.fistN >= FIST_FRAMES);
+  const fists = keyBrake || hands.fists(now);
   trackHands(left, right, now);
   if (fists && !brake) startBrake();
   else if (brake?.thrown) {                      // thrown away: stays stopped until two fists come back and open again
@@ -2092,6 +1907,7 @@ function frame(nowMs) {
   drawGuns(now, dt);
   drawBursts(now);
   if (counting) label(W / 2, CAM_H * 0.42, "RECORDING IN", String(counting), 180);
+  drawLab(now);
   drawSubtitles();
   if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
   g.restore();
@@ -2189,7 +2005,7 @@ $("start").onclick = async () => {
     initGun3D();                                 // build the 3D pistol now so the first shot doesn't stall (off if no WebGL)
     log(`Air DJ started: ${tracks.length} track${tracks.length === 1 ? "" : "s"}`);
     await play(idx);
-    $("rec").disabled = false; $("start").hidden = true;
+    $("rec").disabled = false; $("start").hidden = true; labUi();
     status("Running. Show your hands.");
     pumpSubs();                                   // transcribe + translate the whole playlist in the background
   } catch (err) {
@@ -2229,6 +2045,107 @@ addEventListener("keydown", e => {
 addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
 addEventListener("blur", () => { keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
 canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; });   // mouse height stands in for hand height (keys H / C / S)
+
+// ---------------------------------------------------------------- gesture lab
+// Record takes of each gesture (the hand points plus the cues you followed) and see how well they were recognised.
+// lab.js does the replaying and scoring; takes are kept in the browser (db.js) and can be exported as a file.
+const LAB_GESTURES = catalogue();
+const LAB_PRE = 2.5;                             // s between pressing Record and the take starting
+let labTakes = [], lab = null;                   // lab: the take being recorded { gest, plan, t0, frames, queue }
+$("labGesture").replaceChildren(...LAB_GESTURES.map(x => new Option(x.name, x.id)));
+
+function labStart(queue) {                       // queue: gesture ids to record, one take each
+  const gest = LAB_GESTURES.find(x => x.id === queue[0]);
+  lab = { gest, plan: cuesFor(gest), t0: performance.now() / 1000 + LAB_PRE, frames: [], queue: queue.slice(1) };
+  $("labGesture").value = gest.id;
+  labUi();
+}
+function labFrame(seen, now) {                   // every tracked frame: a running take keeps the hands' points
+  if (!lab) return;
+  const t = now - lab.t0;
+  if (t >= 0 && t < lab.plan.secs) lab.frames.push({ t: Math.round(t * 1000) / 1000, hands: seen.map(packHand) });
+}
+function drawLab(now) {                          // the cue banner; also ends the take when its time is up
+  if (!lab) return;
+  const t = now - lab.t0, { gest, plan } = lab;
+  if (t >= plan.secs) { labFinish(); return; }
+  const cue = t < 0 ? { text: `Next: ${gest.say}`, on: false, left: -t } : cueAt(gest, plan, t);
+  // big enough to read from a step back: a banner on top, and a green frame around the picture while "do it now"
+  const w = Math.min(W - 40, 1100), x = (W - w) / 2, y = 20, h = 190, font = "-apple-system, Helvetica, Arial, sans-serif";
+  g.save();
+  if (cue.on) { g.strokeStyle = "#3dff86"; g.lineWidth = 14; g.strokeRect(7, 7, W - 14, CAM_H - 14); }
+  g.fillStyle = cue.on ? "rgba(18,120,62,.92)" : "rgba(18,18,24,.9)"; g.fillRect(x, y, w, h);
+  g.fillStyle = "#e9c46a"; g.fillRect(x, y + h - 8, w * clamp(t / plan.secs, 0, 1), 8);   // how far through the take
+  g.textAlign = "center"; g.textBaseline = "middle"; g.fillStyle = "#fff";
+  g.font = `600 26px ${font}`; g.fillText(`GESTURE LAB · ${gest.name}`, W / 2, y + 32, w - 24);
+  g.font = `600 ${cue.text.length > 12 ? 40 : 88}px ${font}`;
+  g.fillText(cue.text + (cue.left > 0.05 && cue.text !== "NOW" ? `   ${Math.ceil(cue.left)}` : ""), W / 2, y + 108, w - 24);
+  g.restore();
+}
+function labFinish() {
+  const { gest, plan, frames, queue } = lab;
+  lab = null;
+  const take = { id: `${Date.now()}-${gest.id}`, v: TAKE_VERSION, gesture: gest.id, at: new Date().toISOString(),
+                 secs: plan.secs, cues: plan.cues, view: { vw: video.videoWidth, vh: video.videoHeight }, frames };
+  labTakes.push(take);
+  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take))]))}`);
+  dbRun("takes", "readwrite", s => s.put(take)).catch(err => {
+    console.warn("lab:", err); status("Couldn't keep this take in the browser: export it before closing the tab.");
+  });
+  renderLab();
+  if (queue.length) labStart(queue); else { labUi(); status("Take recorded: results are in the Gesture Lab table."); }
+}
+function labUi() {
+  $("labRec").disabled = $("labAll").disabled = !started;
+  $("labRec").textContent = lab ? "■ Stop" : "● Record take";
+  $("labRec").classList.toggle("on", !!lab);
+  $("labAll").hidden = !!lab;
+  $("labGesture").disabled = !!lab;
+}
+function renderLab() {
+  const mark = { good: "✓", shaky: "~", poor: "✕" };
+  $("labTable").replaceChildren(...report(LAB_GESTURES, labTakes).map(({ g: gest, takes, summary }) => {
+    const tr = document.createElement("tr"), name = document.createElement("td"), res = document.createElement("td");
+    name.textContent = gest.name;
+    res.textContent = summary ? `${mark[summary.grade]} ${describe(summary)}` : "–";
+    res.className = summary?.grade || "";
+    if (takes.length) res.append(rowButton("x", "✕", `Delete the ${takes.length} take${takes.length === 1 ? "" : "s"} of this gesture`, () => labDelete(t => t.gesture === gest.id)));
+    tr.title = `${takes.length} take${takes.length === 1 ? "" : "s"}. Click to choose this gesture.`;
+    tr.onclick = () => { if (!lab) $("labGesture").value = gest.id; };
+    tr.append(name, res);
+    return tr;
+  }));
+  $("labCount").textContent = labTakes.length ? `${labTakes.length} take${labTakes.length === 1 ? "" : "s"}` : "";
+}
+function labDelete(which) {
+  const gone = labTakes.filter(which);
+  labTakes = labTakes.filter(t => !which(t));
+  dbRun("takes", "readwrite", s => { for (const t of gone) s.delete(t.id); }).catch(err => console.warn("lab:", err));
+  renderLab();
+}
+$("labRec").onclick = e => {
+  e.currentTarget.blur();
+  if (lab) { lab = null; labUi(); status("Take stopped, nothing kept."); } else labStart([$("labGesture").value]);
+};
+$("labAll").onclick = e => { e.currentTarget.blur(); labStart(LAB_GESTURES.map(x => x.id)); };
+$("labClear").onclick = () => { if (labTakes.length && confirm(`Delete all ${labTakes.length} gesture takes?`)) labDelete(() => true); };
+$("labExport").onclick = () => {
+  if (!labTakes.length) { status("No takes to export yet."); return; }
+  const name = saveTake(new Blob([JSON.stringify({ app: "air-dj", v: TAKE_VERSION, takes: labTakes })], { type: "application/json" }), "json", "air-dj-gestures");
+  status(`Saved ${name}.`);
+};
+$("labImport").onchange = async e => {
+  const file = e.target.files[0]; e.target.value = "";
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text()), have = new Set(labTakes.map(t => t.id));
+    const fresh = (Array.isArray(data) ? data : data.takes).filter(t => validTake(t) && !have.has(t.id) && have.add(t.id));
+    labTakes.push(...fresh);
+    await dbRun("takes", "readwrite", s => { for (const t of fresh) s.put(t); }).catch(err => console.warn("lab:", err));
+    renderLab(); status(`Imported ${fresh.length} take${fresh.length === 1 ? "" : "s"}.`);
+  } catch (err) { console.warn("lab import:", err); status("That file isn't a gesture export."); }
+};
+dbRun("takes", "readonly", s => s.getAll()).then(list => { labTakes = list.filter(validTake); }, err => console.warn("lab:", err)).then(renderLab);
 
 // ---------------------------------------------------------------- recording
 // Record now, set the sync after. During a take nothing is guessed or shifted: the picture is encoded (H.264, the
@@ -2475,11 +2392,11 @@ async function muxTake(take, sound) {            // the recorded picture + a mix
   muxer.finalize();
   return sink.blob("video/mp4");
 }
-function saveTake(blob, ext) {
+function saveTake(blob, ext, name = "air-dj") {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   const d = new Date(), two = n => String(n).padStart(2, "0");   // local date and time, e.g. air-dj-2026-11-27-183205
-  a.download = `air-dj-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${ext}`;
+  a.download = `${name}-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   return a.download;

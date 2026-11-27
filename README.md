@@ -44,6 +44,13 @@ away). A face on screen sometimes gets laser eyes on a kick.
   fine-tunes it.
 - MP4 (H.264 + AAC). Settings → Layout → Instagram 9:16 for 1080x1920. Aim for 30 fps or more (shown in the panel).
 
+## Gesture lab
+
+How well does it recognise *your* hands? Open **Gesture Lab** in the panel, press **All in a row** (about 4 minutes)
+and follow the cues on the video. The table then shows, per gesture, how often it was caught, how steadily it held,
+how late it was and what fired by mistake. Only hand points are kept, never pictures. **Export** saves the takes as
+a file; `npm run gestures` scores exported files from the terminal (see `CONTRIBUTING.md`).
+
 ## Your own pictures and sounds
 
 The repo ships none: the app synthesizes its siren and gunshot and uses flat colours as wallpapers. To use your own,

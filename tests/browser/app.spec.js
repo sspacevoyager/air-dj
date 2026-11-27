@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import { serveApp, makeSong, startApp, collectLogs, OPTIONAL } from "./helpers.js";
+import { serveApp, makeSong, startApp, collectLogs, useFakeHands, OPTIONAL } from "./helpers.js";
 
 test("starts and plays with no errors and no missing files", async ({ page }, info) => {
   const { errors } = collectLogs(page);
@@ -111,5 +111,47 @@ test("demo song: made in the browser, plays, tempo found, comes back after a rel
   await expect.poll(() => logs.find(l => /Tempo: \d+ BPM/.test(l))).toMatch(/Tempo: 124 BPM/);
   await page.waitForTimeout(1000);
   expect(sent).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("gestures end to end: a scripted hand holds a pad, the effect comes on, and the lab scores the take", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  // the left thumb goes onto the middle finger whenever the lab's cue asks (0.3 s late, like a person)
+  await useFakeHands(page, (t, { hand, POSES }) => {
+    const s = window.labScript, on = s && s.on.some(([a, b]) => t >= s.t0 + a + 0.3 && t < s.t0 + b + 0.3);
+    return [hand("L", on ? POSES.pad(12) : POSES.open), hand("R")];
+  });
+  await startApp(page, [makeSong(info.outputPath("song.wav"))]);
+  await page.click("#labWin summary");
+  await page.selectOption("#labGesture", "L12");
+  await page.evaluate(() => {                                         // the cue times of a hold take, from the click on
+    window.labScript = { t0: performance.now() / 1000 + 2.5, on: [[2, 4.5], [6.5, 9], [11, 13.5], [15.5, 18]] };
+    document.getElementById("labRec").click();
+  });
+  await expect(page.locator("#labRec")).toContainText("Stop");
+  const row = page.locator("#labTable tr", { hasText: "Left thumb on middle (bass)" });
+  await expect(row).toContainText("caught 4/4", { timeout: 40_000 });
+  await expect(row).toContainText("held 100%");
+  await expect(row.locator("td.good")).toHaveCount(1);
+  expect(logs.some(l => /LEVELS.*Bass boost/.test(l))).toBe(true);    // the live app heard the same gesture
+  expect(logs.some(l => /Lab \| Left thumb on middle \(bass\): caught 4\/4/.test(l))).toBe(true);
+
+  // export, clear, import: the take survives the round trip
+  const download = page.waitForEvent("download");
+  await page.click("#labExport");
+  const file = info.outputPath("gestures.json");
+  await (await download).saveAs(file);
+  const data = JSON.parse(fs.readFileSync(file, "utf8"));
+  expect(data.takes).toHaveLength(1);
+  expect(data.takes[0].frames.length).toBeGreaterThan(100);
+  expect(JSON.stringify(data)).not.toMatch(/data:image|blob:/);        // points only
+  page.once("dialog", d => d.accept());
+  await page.click("#labClear");
+  await expect(row).not.toContainText("caught");
+  await page.setInputFiles("#labImport", file);
+  await expect(row).toContainText("caught 4/4");
+  await page.reload();                                                // and it is kept in the browser
+  await expect(page.locator("#labTable tr", { hasText: "Left thumb on middle (bass)" })).toContainText("caught 4/4");
   expect(errors).toEqual([]);
 });

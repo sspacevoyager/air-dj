@@ -15,3 +15,5 @@ don't have the rights to share never end up in the repository.
 | `jungle` | a drum loop (key 6): `file`, its tempo `bpm` and its length in `beats` | key 6 does nothing |
 
 3. Reload the page (Cmd+Shift+R).
+
+Gesture Lab exports go in `gestures/` here: `npm run gestures` scores every `.json` in it.

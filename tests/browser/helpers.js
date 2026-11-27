@@ -20,6 +20,14 @@ export async function serveApp(page) {
   return missing;
 }
 
+// Swap the hand tracker for a scripted one (fake-vision.mjs): script(seconds, { hand, POSES }) runs in the page for
+// every tracked frame and returns the hands to "see". Call after serveApp, before the page loads.
+export async function useFakeHands(page, script) {
+  await page.route("**/vendor/vision_bundle.mjs", route => route.fulfill({
+    status: 200, contentType: "text/javascript", body: fs.readFileSync(path.join(ROOT, "tests/browser/fake-vision.mjs")) }));
+  await page.addInitScript(`window.fakeHands = ${script}`);
+}
+
 // A test song: a kick on every beat (from firstKick on) over a quiet tone, as a 16-bit mono WAV file.
 export function makeSong(file, { bpm = 120, secs = 30, firstKick = 1, tone = 220 } = {}) {
   const sr = 22050, n = sr * secs, data = new Float32Array(n), beat = 60 / bpm;
