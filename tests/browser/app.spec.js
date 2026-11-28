@@ -275,3 +275,28 @@ test("moving gestures: a clap, a Shift swipe to the next track, and a Shift scra
   await expect.poll(() => [logs.filter(l => l === "Clap").length, logs.filter(l => l === "Scratch").length]).toEqual([2, 2]);
   expect(errors).toEqual([]);
 });
+
+test("two decks: the next song loads on deck B in time, mixes over, and takes over as the playing song", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  const a = makeSong(info.outputPath("A.wav"), { bpm: 120, secs: 90 }), b = makeSong(info.outputPath("B.wav"), { bpm: 100, secs: 90, tone: 330 });
+  await startApp(page, [a, b]);
+  await page.keyboard.press("m");                                    // load the next song on deck B
+  await expect.poll(() => logs.find(l => l.startsWith("Deck B:")), { timeout: 10_000 }).toMatch(/Deck B: B\.wav \(100 BPM, playing at 120\)/);
+  await expect(page.locator("#deckB")).toContainText("B: B");
+  await expect(page.locator("#fade")).toBeEnabled();
+  // after a few seconds its beats sit on A's (within 30 ms)
+  await page.waitForTimeout(5000);
+  const err = await page.evaluate(() => window.deckError?.());
+  expect(Math.abs(err)).toBeLessThan(0.06);
+  await page.keyboard.press("]"); await page.keyboard.press("]");    // the crossfader by key
+  await expect(page.locator("#fade")).toHaveValue("0.2");
+  await page.keyboard.press("m");                                    // mix over: 8 bars at 120 BPM = 16 s
+  await expect.poll(() => logs.some(l => l.startsWith("Deck B takes over: B.wav")), { timeout: 30_000 }).toBe(true);
+  await expect(page.locator("#now")).toContainText("Playing 2/2: B");
+  await expect(page.locator("#deckB")).toContainText("empty");
+  await expect(page.locator("#fade")).toHaveValue("0");
+  const at = await page.locator("#tcur").textContent();              // B carried on from where it was, not from the top
+  expect(+at.split(":")[1]).toBeGreaterThan(15);
+  expect(errors).toEqual([]);
+});

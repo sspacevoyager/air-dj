@@ -48,6 +48,17 @@
       <div id="presetPads"></div>
     </section>
 
+    <section class="win" id="deckWin">
+      <div class="bar"><span>DECK B</span><span>mix two songs</span></div>
+      <p id="deckB"></p>
+      <label class="field fader">A <input id="fade" type="range" min="0" max="1" step="0.01" value="0" aria-label="Crossfader" disabled> B</label>
+      <div class="row">
+        <button id="mix" disabled title="M. No deck B: loads the next song on it, in time. Deck B loaded: mixes over to it, then it takes over">Load next on B</button>
+        <button id="take" disabled title="Deck B becomes the playing song now">Take over</button>
+        <button id="eject" disabled title="Stop deck B">Eject</button>
+      </div>
+    </section>
+
     <section class="win" id="playlistWin">
       <div class="bar"><span>PLAYLIST</span><span id="plCount"></span></div>
       <ol id="playlist"></ol>
@@ -104,7 +115,7 @@
       <p>Hands apart: volume · hands up: echo · two fists: record stop, then swing to throw it away.</p>
       <p class="keys"><kbd>⏎</kbd> rec <kbd>Space</kbd> pause <kbd>N</kbd>/<kbd>P</kbd> track <kbd>1</kbd> bass <kbd>3</kbd> hat
          <kbd>4</kbd> pistol <kbd>6</kbd> jungle <kbd>B</kbd> roll <kbd>C</kbd> crush <kbd>H</kbd> octaves <kbd>S</kbd> siren
-         <kbd>T</kbd> stop <kbd>X</kbd> throw <kbd>E</kbd> eyes <kbd>7</kbd>–<kbd>0</kbd> <kbd>-</kbd> presets <kbd>K</kbd> clap <kbd>G</kbd> scratch</p>
+         <kbd>T</kbd> stop <kbd>X</kbd> throw <kbd>E</kbd> eyes <kbd>7</kbd>–<kbd>0</kbd> <kbd>-</kbd> presets <kbd>K</kbd> clap <kbd>G</kbd> scratch <kbd>M</kbd> mix <kbd>[</kbd> <kbd>]</kbd> crossfader</p>
     </details>
 
     <details class="win" id="labWin">

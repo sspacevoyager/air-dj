@@ -52,6 +52,17 @@ Sets of effects in one move, landing on the beat: ask for one and it starts on t
 **Shift** = hold your left hand as a fist: the right hand's pads then call presets, not their own effects. The
 panel's Presets pads do the same with a click.
 
+## Two decks
+
+Mix one song into the next, like a DJ. **M** (or "Load next on B") puts the next song on deck B: it plays in time
+with the song you hear, at its tempo and on its beats, silent until you bring it in. Then either:
+
+- press **M** again: an automatic mix over 8 bars, after which deck B takes over as the playing song, or
+- move the crossfader yourself: the slider, the keys **[** and **]**, or under Shift the right hand's position
+  (left of the picture = A, right = B), and press **Take over** when you are on B.
+
+The **B** button on a playlist row loads that song on deck B. All effects and gestures apply to the mix.
+
 ## Moving gestures
 
 - **Clap** (anywhere, or key K): a clap with a crash.

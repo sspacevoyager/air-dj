@@ -129,3 +129,8 @@ p.keys { line-height: 2; }
 #presetPads button { padding: 10px 4px; font-size: 13px; touch-action: none; }
 #presetPads button.on { background: linear-gradient(#54e08a, #1c8a47); color: #04140a; }
 #presetPads button.wait { animation: blink .4s steps(2) infinite; color: var(--gold); }
+
+/* ---- deck B */
+label.fader { grid-template-columns: auto 1fr auto; font-weight: bold; color: var(--gold); }
+#fade { width: 100%; accent-color: var(--gold); }
+#deckWin .row button { padding: 8px 4px; font-size: 13px; }

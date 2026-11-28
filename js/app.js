@@ -11,6 +11,7 @@
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
 //   presets         sets of effects that land on the beat: keys, panel pads, Shift gestures (presets.js)
+//   two decks       deck B in time with the playing song, the crossfader, mixing over (decks.js has the sums)
 //   moving gestures clap, swipe, scratch (motion.js watches how the hands move)
 //   outputs         MIDI out / in (midi.js) and the choice of sound device
 //   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
@@ -31,6 +32,7 @@ import { run as dbRun } from "./db.js";
 import { createPresets } from "./presets.js";
 import { createMidi } from "./midi.js";
 import { createMotion } from "./motion.js";
+import { tempoRatio, beatError, beatNudge, fadeGains } from "./decks.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -231,6 +233,8 @@ async function setupAudio() {
   gain.connect(master);
   songIn = ctx.createGain();                     // where the song (and the beat roll) enter the chain
   songGain = ctx.createGain(); songGain.connect(songIn);   // muted while a beat roll plays over it
+  fadeA = ctx.createGain(); fadeA.connect(songGain);        // the crossfader's side of deck A (decks section)
+  fadeB = ctx.createGain(); fadeB.gain.value = 0; fadeB.connect(songIn);
   if (shifterOk) try { oct = makeOctaves(); } catch (err) { oct = null; console.warn("octaves unavailable:", err); }
   if (oct) {                                     // the song waits for the octave voices
     const wait = ctx.createDelay(0.2); songDelay = OCT_LATENCY / ctx.sampleRate; wait.delayTime.value = songDelay;
@@ -679,8 +683,8 @@ async function play(i, offset = null, { immediate = false } = {}) {
   source.buffer = buf;
   source.playbackRate.value = state.speed;
   const sg = ctx.createGain(); sg.gain.setValueAtTime(0, at); sg.gain.linearRampToValueAtTime(1, at + SWITCH_FADE);
-  source.connect(sg); sg.connect(songGain); source.__g = sg;
-  source.onended = () => { sg.disconnect(); if (my === token) play(idx + 1, 0, { immediate: true }); };   // song finished: on to the next one
+  source.connect(sg); sg.connect(fadeA); source.__g = sg;
+  source.onended = () => { sg.disconnect(); if (my === token) { if (deckB) takeOver(); else play(idx + 1, 0, { immediate: true }); } };   // song finished: deck B takes over, else on to the next one
   offset = clamp(offset, 0, Math.max(0, buf.duration - 0.05));
   source.start(at, offset);
   songPos = offset; lastAudioT = at;              // the song's clock starts when it really starts
@@ -1047,7 +1051,8 @@ function renderPlaylist() {
     sub.className = "sub " + (t.sub || ""); sub.textContent = $("subs").checked ? SUB_LABEL[t.sub] || "" : "";
     if (t.sub === "error" && t.subError) sub.title = t.subError;   // hover the "subs failed" tag for the reason
     li.append(name, sub);
-    if (!isPlaying(i)) li.append(rowButton("x", "✕", "Remove from the playlist", () => removeTrack(i)));
+    if (started && !isPlaying(i) && deckB?.track !== t) li.append(rowButton("add", "B", "Load on deck B, in time with the playing song", () => loadB(t)));
+    if (!isPlaying(i) && deckB?.track !== t) li.append(rowButton("x", "✕", "Remove from the playlist", () => removeTrack(i)));
     if (i === idx && started) li.className = "on";
     li.onclick = () => {
       if (started) play(i);
@@ -1077,7 +1082,7 @@ function addToPlaylist(list) {
   return fresh.length;
 }
 function removeTrack(i) {
-  if (isPlaying(i)) return;                      // the song you hear stays (switch to another one first)
+  if (isPlaying(i) || deckB?.track === tracks[i]) return;   // the songs you hear stay (switch to another one first)
   tracks.splice(i, 1);
   if (i < idx || idx >= tracks.length) idx = Math.max(0, idx - 1);
   savePlaylist(); renderPlaylist();
@@ -1885,6 +1890,7 @@ function frame(nowMs) {
   const grab = shift && !!right && right.n < SCRATCH_PINCH && sides.R.pad === null;
   runScratch(grab ? handVx : keyScratch ? (mouseX - lastMouseX) / Math.max(dt, 1e-3) * SCRATCH_MOUSE : null, dt);
   lastMouseX = mouseX;
+  runDecks(shift && right && !grab ? right.palm[0] / W : null);
   const pre = runPresets();
   if (pre.set.filter !== undefined) state.filterStep = Math.min(state.filterStep, pre.set.filter);
   if (pre.set.echo !== undefined) state.echo = Math.max(state.echo, pre.set.echo);
@@ -2058,7 +2064,7 @@ $("start").onclick = async () => {
     initGun3D();                                 // build the 3D pistol now so the first shot doesn't stall (off if no WebGL)
     log(`Air DJ started: ${tracks.length} track${tracks.length === 1 ? "" : "s"}`);
     await play(idx);
-    $("rec").disabled = false; $("start").hidden = true; labUi();
+    $("rec").disabled = false; $("start").hidden = true; labUi(); renderDecks();
     sinkMenu().catch(() => {});                  // output names are readable now that the camera is allowed
     status("Running. Show your hands.");
     pumpSubs();                                   // transcribe + translate the whole playlist in the background
@@ -2091,6 +2097,8 @@ addEventListener("keydown", e => {
   if (k === "s") keySiren = true;
   if (k === "t") keyBrake = true;
   if (k === "g") keyScratch = true;
+  if (k === "m") mixKey();
+  if (k === "[" || k === "]") setFade(fade + (k === "]" ? 0.1 : -0.1));
   if (k === "k") clapped();
   const preset = presets.list.find(x => x.key === k);
   if (preset) presets.press(preset.id, beatNow());
@@ -2150,6 +2158,7 @@ function drawPresets(pre, shift, left) {         // on the video: what is on, wh
   g.restore();
   if (shift && left) label(left.palm[0], left.palm[1] - 70, "", "SHIFT", 34);
   if (scratch) label(W / 2, CAM_H * 0.42, "", "SCRATCH", 64);
+  drawDecks();
 }
 const SHIFT_NAMES = { pad12: "middle", pad16: "ring", pad20: "pinky", shot: "gun" };
 $("presetPads").replaceChildren(...presets.list.map(p => {
@@ -2162,6 +2171,107 @@ $("presetPads").replaceChildren(...presets.list.map(p => {
   b.onpointerup = b.onpointerleave = () => { presets.release(p.id, beatNow()); b.blur(); };
   return b;
 }));
+
+// ---------------------------------------------------------------- two decks
+// Deck A is the playing song with all its effects. Deck B is a second song from the playlist, played in time with
+// A: at A's tempo (decks.js works out the rate) and with its beats pulled onto A's. The crossfader blends the two;
+// when B has taken over it becomes the playing song (deck A) and B is free for the next one.
+//   M           no deck B: load the next song on it. Deck B loaded: mix over to it in MIX_BARS bars, then hand over.
+//   [ and ]     crossfader towards A / B; the slider in the panel; under Shift, where the right hand is (left = A)
+const MIX_BARS = 8;
+let fadeA, fadeB, deckB = null, fade = 0, autoMix = null;   // deckB: { track, src, amp, pos, lastT, per }; autoMix: the beat it began on
+async function loadB(track) {
+  if (!source || !track || track === tracks[idx]) return;
+  ejectB();
+  const i = tracks.indexOf(track);
+  let buf;
+  try { buf = await decode(i); analyse(i, buf); } catch (err) { status(`Can't load ${baseName(track.file.name)} on deck B.`); console.warn(err); return; }
+  if (!source || deckB) return;
+  // start on A's next beat, from B's own first beat, at A's tempo
+  const a = tracks[idx], beat = 60 / bpm, rateA = Math.max(0.25, source.playbackRate.value);
+  const pos = songPos + Math.max(0, ctx.currentTime - lastAudioT) * rateA;
+  let next = a.grid.phase + Math.ceil((pos - a.grid.phase) / beat) * beat;
+  if ((next - pos) / rateA < 0.05) next += beat;
+  const at = ctx.currentTime + (next - pos) / rateA, { rate, per } = tempoRatio(bpm, track.bpm);
+  const src = ctx.createBufferSource(), amp = ctx.createGain();
+  src.buffer = buf; src.playbackRate.value = rate * rateA;
+  amp.gain.setValueAtTime(0, at); amp.gain.linearRampToValueAtTime(1, at + SWITCH_FADE);
+  src.connect(amp); amp.connect(fadeB); src.start(at, track.grid.first);
+  src.onended = () => { amp.disconnect(); if (deckB?.src === src) ejectB(); };
+  deckB = { track, buf, src, amp, pos: track.grid.first, lastT: at, per };
+  log(`Deck B: ${track.file.name} (${track.bpm} BPM, playing at ${Math.round(track.bpm * rate)})`);
+  renderPlaylist(); renderDecks();
+}
+function ejectB() {
+  if (!deckB) return;
+  const { src, amp } = deckB, t = ctx.currentTime;
+  deckB = null; autoMix = null;
+  ramp(amp.gain, 0, SWITCH_FADE); src.onended = () => amp.disconnect();
+  try { src.stop(t + SWITCH_FADE + 0.01); } catch {}
+  setFade(0); renderPlaylist(); renderDecks();
+}
+function setFade(x) {
+  fade = clamp(x, 0, 1);
+  if (ctx) { const { a, b } = fadeGains(deckB ? fade : 0), t = ctx.currentTime; fadeA.gain.setTargetAtTime(a, t, 0.02); fadeB.gain.setTargetAtTime(b, t, 0.02); }
+  $("fade").value = fade;
+}
+// Deck B becomes the playing song, from exactly where it is.
+function takeOver() {
+  if (!deckB) return;
+  const { track, buf, pos, src } = deckB, i = tracks.indexOf(track);
+  const here = pos + Math.max(0, ctx.currentTime - deckB.lastT) * src.playbackRate.value + 0.01 * src.playbackRate.value;
+  ejectB();
+  if (i < 0) return;
+  track.buf = buf;                               // (it may have been freed as "not a neighbour")
+  log(`Deck B takes over: ${track.file.name}`);
+  play(i, here, { immediate: true });
+}
+function mixKey() {
+  if (!source) return;
+  if (!deckB) { if (tracks.length > 1) loadB(tracks[(idx + 1) % tracks.length]); else status("Add a second song to mix into."); }
+  else if (autoMix === null) { autoMix = Math.ceil(beatNow() / 4) * 4; log(`Mixing to deck B over ${MIX_BARS} bars`); }
+}
+// every frame: keep B in time, move the crossfader (hand: 0..1 across the picture under Shift, or null)
+function runDecks(hand) {
+  if (!deckB || !source) return;
+  // B's position is worked out for the same instant as A's (lastAudioT, set at the top of the frame): comparing them
+  // at different moments within a slow frame would look like a beat error that isn't there
+  const t = ctx.currentTime, at = lastAudioT, b = deckB, a = tracks[idx];
+  if (at > b.lastT) { b.pos += (at - b.lastT) * b.src.playbackRate.value; b.lastT = at; }
+  const rateA = source.playbackRate.value;       // follows the speed pinch and a record stop
+  const err = a?.grid && at >= b.lastT ? beatError(songPos, a.grid, bpm, b.pos, b.track.grid, b.track.bpm, b.per) : 0;
+  b.per = tempoRatio(bpm, b.track.bpm).per;
+  b.src.playbackRate.setTargetAtTime(Math.max(0.001, tempoRatio(bpm, b.track.bpm).rate * rateA * beatNudge(err)), t, 0.03);
+  if (autoMix !== null) {
+    const done = (beatNow() - autoMix) / (MIX_BARS * 4);
+    if (done >= 1) { takeOver(); return; }
+    if (done > 0) setFade(done);
+  } else if (hand !== null) setFade(norm(hand, 0.25, 0.75));
+}
+// how far B's beats are from A's right now, in beats (for the tests and for curiosity in the console)
+window.deckError = () => deckB && tracks[idx]?.grid ? beatError(songPos, tracks[idx].grid, bpm, deckB.pos, deckB.track.grid, deckB.track.bpm, deckB.per) : null;
+function drawDecks() {                           // on the video: the crossfader and what is on deck B
+  if (!deckB) return;
+  const w = 360, x = W / 2 - w / 2, y = CAM_H - 70;
+  g.save();
+  g.fillStyle = "rgba(20,20,26,.8)"; g.fillRect(x, y, w, 14);
+  g.fillStyle = "#e9c46a"; g.fillRect(x + fade * (w - 16), y - 6, 16, 26);
+  g.restore();
+  label(x - 24, y - 12, "", "A", 30); label(x + w + 24, y - 12, "", "B", 30);
+  label(W / 2, y - 44, "", `B: ${baseName(deckB.track.file.name)}${autoMix !== null ? "  ·  MIXING" : ""}`, 24);
+}
+function renderDecks() {
+  $("deckB").textContent = deckB ? `B: ${baseName(deckB.track.file.name)} · ${deckB.track.bpm} BPM` : "Deck B: empty. M loads the next song.";
+  $("mix").textContent = deckB ? `Mix over (${MIX_BARS} bars)` : "Load next on B";
+  $("take").disabled = $("eject").disabled = $("fade").disabled = !deckB;
+  $("mix").disabled = !started;
+}
+$("mix").onclick = e => { e.currentTarget.blur(); mixKey(); };
+$("take").onclick = e => { e.currentTarget.blur(); takeOver(); };
+$("eject").onclick = e => { e.currentTarget.blur(); ejectB(); };
+$("fade").oninput = e => { autoMix = null; setFade(+e.target.value); };
+$("fade").onchange = e => e.target.blur();
+renderDecks();
 
 // ---------------------------------------------------------------- moving gestures: clap, swipe, scratch
 // motion.js watches how the hands move. A clap anywhere is a clap sound. Under Shift (left fist), a sideways sweep of
@@ -2182,7 +2292,8 @@ function clapped() {
 function moved(m, now) {                         // every tracked frame: what motion.js saw
   handVx = m.vx;
   if (m.clap && !brake) clapped();
-  if (m.swipe && shiftHeld(now) && !scratch && source) { log(`Swipe ${m.swipe}`); if (m.swipe === "right") nextTrack(); else prevTrack(); }
+  // (with deck B loaded there is no swipe: the hand's position is the crossfader)
+  if (m.swipe && shiftHeld(now) && !scratch && source && !deckB) { log(`Swipe ${m.swipe}`); if (m.swipe === "right") nextTrack(); else prevTrack(); }
 }
 // speed: how fast the record is pushed (hand sizes / s, signed), or null = not scratching
 function runScratch(speed, dt) {
