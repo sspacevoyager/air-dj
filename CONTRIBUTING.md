@@ -54,6 +54,8 @@ CI runs both on every push and pull request (`.github/workflows/ci.yml`).
   `sides.R`; taps and shots come back as events.
 - **presets**: `js/presets.js` keeps the queue and timing (in beats, testable without sound); the app applies what
   is in force on top of the hands' values every frame. Add a preset to `DEFAULT_PRESETS` there.
+- **moving gestures**: `js/motion.js` finds claps, swipes and the right hand's sideways speed from hand positions
+  over time; the app turns them into a clap sound, track switches and the scratch.
 - **outputs**: `js/midi.js` turns each frame's values into MIDI messages (only what changed); the app also lets the
   player pick the sound device.
 - **gesture lab**: records takes of gestures with on-screen cues; `js/lab.js` replays and scores them, and turns

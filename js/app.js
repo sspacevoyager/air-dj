@@ -11,6 +11,7 @@
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
 //   presets         sets of effects that land on the beat: keys, panel pads, Shift gestures (presets.js)
+//   moving gestures clap, swipe, scratch (motion.js watches how the hands move)
 //   outputs         MIDI out / in (midi.js) and the choice of sound device
 //   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
 //   recording       takes: WebCodecs video + raw sound stems, the sync preview, MP4 export
@@ -29,6 +30,7 @@ import { validModel } from "./classifier.js";
 import { run as dbRun } from "./db.js";
 import { createPresets } from "./presets.js";
 import { createMidi } from "./midi.js";
+import { createMotion } from "./motion.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -389,6 +391,7 @@ function hiss(type, freq, t, dur, peak, q = 0.8, out = padBus) {
 const SOUNDS = {
   "HI-HAT": t => hiss("highpass", 7500, t, 0.07, 0.6),
   // presets: the hit of a drop (a deep boom under a crash), and a noise sweep rising for dur seconds into it
+  CLAP: t => { for (const d of [0, 0.011, 0.023]) hiss("bandpass", 1400, t + d, 0.18, 0.9, 1.1); hiss("highpass", 6000, t, 0.9, 0.35); },
   IMPACT: t => { tone("sine", 120, 32, t, 1.1, 1.6); hiss("highpass", 5000, t, 1.6, 0.5); hiss("lowpass", 900, t, 0.5, 0.9); },
   RISER: (t, dur) => {
     const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), a = ctx.createGain();
@@ -1220,7 +1223,7 @@ function applyAudio() {
     oct.send.gain.setTargetAtTime(on ? st.echo : 0, t, tc);           // echo tails ring out after release
     const echoT = clamp(OCT_ECHO_BEATS / beatHz(), 0.05, 3.9);
     oct.dl.delayTime.setTargetAtTime(echoT, t, 0.05); oct.dr.delayTime.setTargetAtTime(echoT, t, 0.05);
-    songGain.gain.setTargetAtTime(roll ? 0 : on ? st.duck : 1, t, 0.05);
+    songGain.gain.setTargetAtTime(roll || scratch ? 0 : on ? st.duck : 1, t, 0.05);
   }
   if (crusher) {
     const c = CRUSH_STEPS[state.crush];
@@ -1827,6 +1830,7 @@ function frame(nowMs) {
       label: res.handedness?.[i]?.[0]?.categoryName, score: res.handedness?.[i]?.[0]?.score }));
     const { L, R, events } = hands.update(seen, now);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
+    moved(motion.update(L && { x: L.palm[0], y: L.palm[1], size: L.size }, R && { x: R.palm[0], y: R.palm[1], size: R.size }, now), now);
     for (const e of events) {
       if (e.type === "shot" && shiftHeld(now)) pressBound("shot"); else if (e.type === "shot") { shootPistol(e.side, e.hand); midi.tap("shot"); }
       else { firePad(e.side, e.finger, e.pos); midi.tap("hat"); }
@@ -1839,7 +1843,8 @@ function frame(nowMs) {
   leftStep = left ? pickStep(left.n, leftStep, SPEED_STEPS.length) : NEUTRAL_SPEED;   // left hand gone: back to the original
   state.speed = SPEED_STEPS[leftStep];
   // right pinch picks a filter step the same way (one octave per step)
-  state.filterStep = right ? pickStep(right.n, state.filterStep, LOWPASS_STEPS.length, R_STEP_HYST) : FILTER_OPEN;   // hand gone: untouched
+  // (under Shift the right hand is busy with presets and scratching: the filter stays where it was)
+  if (!shiftHeld(now)) state.filterStep = right ? pickStep(right.n, state.filterStep, LOWPASS_STEPS.length, R_STEP_HYST) : FILTER_OPEN;   // hand gone: untouched
   // a hand holding crush / octaves uses its height for that, so it must not also move volume or echo
   state.bassOn = keyBass || (!!left && sides.L.pad === 12);   // bass boost: left thumb held on the middle finger
   const crushHeld = !!left && sides.L.pad === 16;
@@ -1876,6 +1881,10 @@ function frame(nowMs) {
   state.crush = crushY !== null ? 1 + crushPick : 0;
   // beat roll: held while the right thumb stays on the middle fingertip (or B is held)
   // presets in force (on the beat) go on top of what the hands set
+  // scratch: Shift + the right hand pinched shut and moved sideways (or G + the mouse moved sideways)
+  const grab = shift && !!right && right.n < SCRATCH_PINCH && sides.R.pad === null;
+  runScratch(grab ? handVx : keyScratch ? (mouseX - lastMouseX) / Math.max(dt, 1e-3) * SCRATCH_MOUSE : null, dt);
+  lastMouseX = mouseX;
   const pre = runPresets();
   if (pre.set.filter !== undefined) state.filterStep = Math.min(state.filterStep, pre.set.filter);
   if (pre.set.echo !== undefined) state.echo = Math.max(state.echo, pre.set.echo);
@@ -2081,6 +2090,8 @@ addEventListener("keydown", e => {
   if (k === "h") keyOct = true;
   if (k === "s") keySiren = true;
   if (k === "t") keyBrake = true;
+  if (k === "g") keyScratch = true;
+  if (k === "k") clapped();
   const preset = presets.list.find(x => x.key === k);
   if (preset) presets.press(preset.id, beatNow());
   if (k === "x") keyThrow = true;               // throw it away (works while the song is held stopped: hold T)
@@ -2089,9 +2100,9 @@ addEventListener("keydown", e => {
   if (k === "c") keyCrushHeld = true;
   if (k === " ") { e.preventDefault(); togglePause(); }
 });
-addEventListener("keyup", e => { const k = e.key.toLowerCase(); const held = presets.list.find(x => x.key === k); if (held) presets.release(held.id, beatNow()); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
-addEventListener("blur", () => { keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
-canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; });   // mouse height stands in for hand height (keys H / C / S)
+addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (k === "g") keyScratch = false; const held = presets.list.find(x => x.key === k); if (held) presets.release(held.id, beatNow()); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
+addEventListener("blur", () => { keyScratch = false; keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
+canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; mouseX = (e.clientX - r.left) / r.width; });   // mouse height stands in for hand height (keys H / C / S)
 
 // ---------------------------------------------------------------- presets
 // Sets of effects switched on with one move, landing on the beat (presets.js keeps the queue and the timing).
@@ -2138,6 +2149,7 @@ function drawPresets(pre, shift, left) {         // on the video: what is on, wh
   texts.forEach((text, i) => { g.fillStyle = i < pre.pending.length ? "#ffd479" : "#3dff86"; g.fillText(text, 24, 150 + i * 40); });
   g.restore();
   if (shift && left) label(left.palm[0], left.palm[1] - 70, "", "SHIFT", 34);
+  if (scratch) label(W / 2, CAM_H * 0.42, "", "SCRATCH", 64);
 }
 const SHIFT_NAMES = { pad12: "middle", pad16: "ring", pad20: "pinky", shot: "gun" };
 $("presetPads").replaceChildren(...presets.list.map(p => {
@@ -2150,6 +2162,66 @@ $("presetPads").replaceChildren(...presets.list.map(p => {
   b.onpointerup = b.onpointerleave = () => { presets.release(p.id, beatNow()); b.blur(); };
   return b;
 }));
+
+// ---------------------------------------------------------------- moving gestures: clap, swipe, scratch
+// motion.js watches how the hands move. A clap anywhere is a clap sound. Under Shift (left fist), a sideways sweep of
+// the right hand switches track, and the right hand pinched shut "holds the record": moving it sideways scratches.
+// The scratch is a slip scratch, as on a CD deck: the song runs on silently underneath and is back, on time, when
+// you let go.
+const motion = createMotion();
+const SCRATCH_PINCH = 0.15;                      // right pinch below this = holding the record
+const SCRATCH_SPAN = 4;                          // s of the song each side of where it was grabbed that can be scratched
+const SCRATCH_RATE = 0.6, SCRATCH_STILL = 0.08;  // playback speed per hand size / s; below this speed: silence
+const SCRATCH_MOUSE = 8, SCRATCH_FADE = 0.008;   // G key: speed for a mouse crossing the picture in 1 s; s fade (no clicks)
+let handVx = 0, keyScratch = false, mouseX = 0.5, lastMouseX = 0.5, scratch = null;
+
+function clapped() {
+  if (!ctx || paused) return;
+  SOUNDS.CLAP(ctx.currentTime + 0.005); log("Clap");
+}
+function moved(m, now) {                         // every tracked frame: what motion.js saw
+  handVx = m.vx;
+  if (m.clap && !brake) clapped();
+  if (m.swipe && shiftHeld(now) && !scratch && source) { log(`Swipe ${m.swipe}`); if (m.swipe === "right") nextTrack(); else prevTrack(); }
+}
+// speed: how fast the record is pushed (hand sizes / s, signed), or null = not scratching
+function runScratch(speed, dt) {
+  if (speed === null || !source || paused || brake) { if (scratch) stopScratch(); return; }
+  if (!scratch) startScratch();
+  const t = ctx.currentTime, rate = clamp(speed * SCRATCH_RATE, -4, 4), dir = Math.abs(rate) < SCRATCH_STILL ? 0 : Math.sign(rate);
+  if (dir !== scratch.dir) {                     // stopped or turned round: a new player, forwards or backwards
+    scratchVoice(null);
+    if (dir) scratchVoice(dir > 0 ? scratch.fwd : scratch.rev, dir > 0 ? scratch.pos : scratch.len - scratch.pos);
+    scratch.dir = dir;
+  }
+  if (dir) scratch.src.playbackRate.setTargetAtTime(Math.abs(rate), t, 0.015);
+  scratch.pos = clamp(scratch.pos + rate * dt, 0.02, scratch.len - 0.02);
+}
+function scratchVoice(buf, offset) {             // swap the scratch's player (null: just stop it), with tiny fades
+  const t = ctx.currentTime, old = scratch.src;
+  if (old) { ramp(old.__g.gain, 0, SCRATCH_FADE); old.stop(t + SCRATCH_FADE + 0.01); scratch.src = null; }
+  if (!buf) return;
+  const src = ctx.createBufferSource(), amp = ctx.createGain();
+  src.buffer = buf; src.playbackRate.value = 0.01; src.__g = amp; src.onended = () => amp.disconnect();
+  ramp(amp.gain, 1, SCRATCH_FADE, 0); src.connect(amp); amp.connect(songIn); src.start(t, offset);
+  scratch.src = src;
+}
+function startScratch() {                        // copy the stretch around here, forwards and backwards
+  const full = source.buffer, sr = full.sampleRate;
+  const a = Math.floor(Math.max(0, songPos - SCRATCH_SPAN) * sr), b = Math.floor(Math.min(full.duration, songPos + SCRATCH_SPAN) * sr);
+  const fwd = ctx.createBuffer(full.numberOfChannels, b - a, sr), rev = ctx.createBuffer(full.numberOfChannels, b - a, sr);
+  for (let c = 0; c < full.numberOfChannels; c++) {
+    const part = full.getChannelData(c).subarray(a, b);
+    fwd.copyToChannel(part, c); rev.copyToChannel(Float32Array.from(part).reverse(), c);
+  }
+  scratch = { fwd, rev, len: (b - a) / sr, pos: songPos - a / sr, dir: 0, src: null };
+  ramp(songGain.gain, 0, SCRATCH_FADE);
+  log("Scratch");
+}
+function stopScratch() {
+  scratchVoice(null); scratch = null;
+  if (!roll) ramp(songGain.gain, 1, 0.03);
+}
 
 // ---------------------------------------------------------------- outputs: MIDI and the sound device
 // MIDI (midi.js): the hands, effects and presets go out as knobs and notes; notes coming in call presets.

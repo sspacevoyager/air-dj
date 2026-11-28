@@ -52,6 +52,13 @@ Sets of effects in one move, landing on the beat: ask for one and it starts on t
 **Shift** = hold your left hand as a fist: the right hand's pads then call presets, not their own effects. The
 panel's Presets pads do the same with a click.
 
+## Moving gestures
+
+- **Clap** (anywhere, or key K): a clap with a crash.
+- **Shift + sweep the right hand sideways**: next track (towards the picture's right) or previous (left), on the beat.
+- **Shift + right hand pinched shut, moved sideways** (or hold G and move the mouse): scratch. The song runs on
+  silently underneath and is back in time when you let go.
+
 ## MIDI and sound output
 
 **Settings → MIDI out → connect...** sends everything on channel 1, so Air DJ can drive Ableton, Traktor, Rekordbox

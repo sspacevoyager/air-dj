@@ -242,3 +242,36 @@ test("outputs: MIDI out sends knobs, effect and preset notes; MIDI in calls a pr
   await expect(page.locator("#sink option").first()).toHaveText("default output");
   expect(errors).toEqual([]);
 });
+
+test("moving gestures: a clap, a Shift swipe to the next track, and a Shift scratch that hands the song back", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  // window.act = { kind, t0 } picks what the scripted hands do from then on
+  await useFakeHands(page, `(t, { hand, POSES }) => {
+    const a = window.act, s = a ? t - a.t0 : 0, kind = a && s < 2.5 ? a.kind : "idle";
+    if (kind === "clap") { const gap = 0.05 + 0.3 * Math.abs(Math.cos(Math.PI * Math.min(s, 0.8) / 0.8)); return [hand("L", POSES.open, [0.5 + gap / 2, 0.6]), hand("R", POSES.open, [0.5 - gap / 2, 0.6])]; }
+    if (kind === "swipe") return [hand("L", POSES.fist), hand("R", POSES.open, [0.45 - 0.35 * Math.min(1, Math.max(0, (s - 0.6) / 0.2)), 0.6])];
+    if (kind === "scratch") return [hand("L", POSES.fist), hand("R", POSES.pinch(0.2), [0.3 + 0.08 * Math.sin(s * 12), 0.6])];
+    return [hand("L"), hand("R")];
+  }`);
+  await startApp(page, [makeSong(info.outputPath("A.wav"), { secs: 60 }), makeSong(info.outputPath("B.wav"), { secs: 60, tone: 330 })]);
+  const act = kind => page.evaluate(k => { window.act = { kind: k, t0: performance.now() / 1000 }; }, kind);
+  await act("clap");
+  await expect.poll(() => logs.filter(l => l === "Clap").length, { timeout: 5000 }).toBe(1);
+  await page.waitForTimeout(2600);
+  await act("swipe");                                                // the hand moves towards the picture's right
+  await expect.poll(() => logs.some(l => l === "Swipe right"), { timeout: 5000 }).toBe(true);
+  await expect(page.locator("#now")).toContainText("2/2");
+  await page.waitForTimeout(2600);
+  const before = await page.locator("#tcur").textContent();
+  await act("scratch");
+  await expect.poll(() => logs.some(l => l === "Scratch"), { timeout: 5000 }).toBe(true);
+  await page.waitForTimeout(3200);                                   // let go: the song is where it would have been
+  expect(logs.filter(l => l === "Scratch").length).toBe(1);
+  expect(await page.locator("#tcur").textContent()).not.toBe(before);
+  expect(logs.some(l => /Record stop|Siren|Preset/.test(l))).toBe(false);
+  await page.keyboard.press("k");                                    // the keyboard stand-ins
+  await page.keyboard.down("g"); await page.mouse.move(300, 400); await page.mouse.move(500, 400, { steps: 10 }); await page.keyboard.up("g");
+  await expect.poll(() => [logs.filter(l => l === "Clap").length, logs.filter(l => l === "Scratch").length]).toEqual([2, 2]);
+  expect(errors).toEqual([]);
+});
