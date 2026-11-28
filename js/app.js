@@ -11,6 +11,7 @@
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
 //   presets         sets of effects that land on the beat: keys, panel pads, Shift gestures (presets.js)
+//   outputs         MIDI out / in (midi.js) and the choice of sound device
 //   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
 //   recording       takes: WebCodecs video + raw sound stems, the sync preview, MP4 export
 // Other files: gestures.js (recognising pinch, pads, fist, finger gun), lab.js (scoring recorded gestures),
@@ -27,6 +28,7 @@ import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, repo
 import { validModel } from "./classifier.js";
 import { run as dbRun } from "./db.js";
 import { createPresets } from "./presets.js";
+import { createMidi } from "./midi.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -1826,8 +1828,8 @@ function frame(nowMs) {
     const { L, R, events } = hands.update(seen, now);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
     for (const e of events) {
-      if (e.type === "shot" && shiftHeld(now)) pressBound("shot"); else if (e.type === "shot") shootPistol(e.side, e.hand);
-      else firePad(e.side, e.finger, e.pos);
+      if (e.type === "shot" && shiftHeld(now)) pressBound("shot"); else if (e.type === "shot") { shootPistol(e.side, e.hand); midi.tap("shot"); }
+      else { firePad(e.side, e.finger, e.pos); midi.tap("hat"); }
     }
     labFrame(seen, now);
   }
@@ -1890,6 +1892,12 @@ function frame(nowMs) {
   if (rollOn && !roll && !brake) startRoll(); else if (!rollOn && roll) stopRoll();
   updateRoll();
   applyAudio();
+  midi.send({
+    cc: { speed: leftStep / (SPEED_STEPS.length - 1), filter: state.filterStep / FILTER_OPEN, volume: state.vol / VOL_MAX,
+          echo: state.echo, pinchL: left?.n, pinchR: right?.n },
+    on: { bass: state.bassOn, crush: state.crush > 0, roll: !!roll, octaves: state.octOn, siren: !!siren, stop: !!brake && !brake.up,
+          ...Object.fromEntries(presets.list.map(p => [p.id, pre.active.includes(p.id)])) },
+  });
 
   updateTransport(now);
 
@@ -2042,6 +2050,7 @@ $("start").onclick = async () => {
     log(`Air DJ started: ${tracks.length} track${tracks.length === 1 ? "" : "s"}`);
     await play(idx);
     $("rec").disabled = false; $("start").hidden = true; labUi();
+    sinkMenu().catch(() => {});                  // output names are readable now that the camera is allowed
     status("Running. Show your hands.");
     pumpSubs();                                   // transcribe + translate the whole playlist in the background
   } catch (err) {
@@ -2141,6 +2150,47 @@ $("presetPads").replaceChildren(...presets.list.map(p => {
   b.onpointerup = b.onpointerleave = () => { presets.release(p.id, beatNow()); b.blur(); };
   return b;
 }));
+
+// ---------------------------------------------------------------- outputs: MIDI and the sound device
+// MIDI (midi.js): the hands, effects and presets go out as knobs and notes; notes coming in call presets.
+const midi = createMidi({
+  presetIds: presets.list.map(p => p.id),
+  onPreset: (id, down) => { if (down) presets.press(id, beatNow()); else presets.release(id, beatNow()); },
+});
+async function midiMenu(wanted) {                  // (re)fill the menu from the browser's MIDI outputs; wanted: the name to select
+  const outs = await midi.outputs(), want = outs.find(o => o.name === wanted);
+  // built from elements: a device name is untrusted text
+  $("midiOut").replaceChildren(new Option("off", ""), ...outs.map(o => new Option(o.name, o.id, false, o === want)));
+  midi.use(want?.id);
+  if (!outs.length) status("No MIDI outputs found. On a Mac: Audio MIDI Setup > MIDI Studio > IAC Driver > Device is online.");
+}
+if (!midi.supported()) $("midiOut").replaceChildren(new Option("not in this browser", "")), $("midiOut").disabled = true;
+else midi.allowed().then(ok => { if (ok && store.get("handdj.midiOut")) return midiMenu(store.get("handdj.midiOut")); }).catch(err => console.warn("midi:", err));
+$("midiOut").onchange = async e => {
+  const sel = e.target; sel.blur();
+  try {
+    if (sel.value === "?") { await midiMenu(store.get("handdj.midiOut")); return; }   // "connect...": Chrome asks, then the list
+    midi.use(sel.value);
+    store.set("handdj.midiOut", sel.value ? sel.selectedOptions[0].text : "");
+  } catch (err) { console.warn("midi:", err); sel.value = ""; status("MIDI was blocked: allow it in Chrome's address bar."); }
+};
+
+// Where the sound plays. The menu shows names once camera access has been granted; the choice is remembered by name.
+async function sinkMenu() {
+  if (!AudioContext.prototype.setSinkId) { $("sink").disabled = true; return; }
+  const outs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audiooutput" && d.label && d.deviceId !== "default");
+  const want = outs.find(d => d.label === store.get("handdj.sink"));
+  $("sink").replaceChildren(new Option("default output", ""), ...outs.map(d => new Option(d.label, d.deviceId, false, d === want)));
+  if (ctx) await useSink(want?.deviceId || "");
+}
+const useSink = id => ctx.setSinkId(id).catch(err => { console.warn("sound output:", err); status("Couldn't switch the sound output."); });
+$("sink").onchange = e => {
+  store.set("handdj.sink", e.target.value ? e.target.selectedOptions[0].text : "");
+  e.target.blur();
+  if (ctx) useSink(e.target.value);
+};
+navigator.mediaDevices?.addEventListener?.("devicechange", () => sinkMenu().catch(() => {}));
+sinkMenu().catch(() => {});
 
 // ---------------------------------------------------------------- gesture lab
 // Record takes of each gesture (the hand points plus the cues you followed) and see how well they were recognised.

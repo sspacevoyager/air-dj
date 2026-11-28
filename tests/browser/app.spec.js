@@ -210,3 +210,35 @@ test("presets: keys and panel pads land on the beat; a left fist turns right-han
   expect(logs.slice(before).some(l => /Siren|Record stop/.test(l))).toBe(false);   // not the pad's own effect, not a record stop
   expect(errors).toEqual([]);
 });
+
+test("outputs: MIDI out sends knobs, effect and preset notes; MIDI in calls a preset; the sound output can be chosen", async ({ page }, info) => {
+  const { logs, errors } = collectLogs(page);
+  await serveApp(page);
+  await page.addInitScript(() => {                                   // a pretend MIDI device that keeps what it is sent
+    window.midiSent = [];
+    const output = { id: "out1", name: "Test Synth", send: m => window.midiSent.push([...m]) };
+    window.midiInput = { id: "in1", name: "Test Pads", onmidimessage: null };
+    navigator.requestMIDIAccess = async () => ({ outputs: new Map([["out1", output]]), inputs: new Map([["in1", window.midiInput]]), onstatechange: null });
+  });
+  await useFakeHands(page, `(t, { hand, POSES }) => [hand("L", t % 4 < 2 ? POSES.pad(12) : POSES.open), hand("R", POSES.pinch(0.7))]`);
+  await startApp(page, [makeSong(info.outputPath("song.wav"), { secs: 60 })]);
+  await page.click("#settingsWin summary");
+  await page.selectOption("#midiOut", "?");                           // connect...
+  await expect(page.locator("#midiOut option")).toHaveText(["off", "Test Synth"]);
+  await page.selectOption("#midiOut", "out1");
+  const sent = () => page.evaluate(() => window.midiSent);
+  const has = async m => (await sent()).some(x => x.join() === m.join());
+  await expect.poll(() => has([0x90, 36, 127]), { timeout: 8000 }).toBe(true);    // bass boost on (left thumb on middle)
+  await expect.poll(() => has([0x80, 36, 0]), { timeout: 8000 }).toBe(true);      // ... and off
+  expect((await sent()).some(m => m[0] === 0xB0 && m[1] === 25 && m[2] > 0 && m[2] < 127)).toBe(true);   // the right pinch as a knob
+  await page.keyboard.down("0");                                     // Dub held on the keyboard -> its note
+  await expect.poll(() => has([0x90, 51, 127]), { timeout: 5000 }).toBe(true);
+  await page.keyboard.up("0");
+  await expect.poll(() => has([0x80, 51, 0]), { timeout: 5000 }).toBe(true);
+  await page.evaluate(() => window.midiInput.onmidimessage({ data: [0x90, 48, 100] }));   // a pad controller plays note 48
+  await expect.poll(() => logs.some(l => l === "Preset: Breakdown"), { timeout: 5000 }).toBe(true);
+  await page.reload();                                               // not auto-connected without the browser's permission
+  await expect(page.locator("#midiOut")).toHaveValue("");
+  await expect(page.locator("#sink option").first()).toHaveText("default output");
+  expect(errors).toEqual([]);
+});

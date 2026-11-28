@@ -52,6 +52,17 @@ Sets of effects in one move, landing on the beat: ask for one and it starts on t
 **Shift** = hold your left hand as a fist: the right hand's pads then call presets, not their own effects. The
 panel's Presets pads do the same with a click.
 
+## MIDI and sound output
+
+**Settings → MIDI out → connect...** sends everything on channel 1, so Air DJ can drive Ableton, Traktor, Rekordbox
+or a synth (on a Mac, switch on the IAC Driver in Audio MIDI Setup to reach other apps):
+
+- knobs (CC): speed 20, filter 21, volume 22, echo 23, left pinch 24, right pinch 25
+- notes: bass 36, crush 37, roll 38, octaves 39, siren 40, record stop 41, hi-hat 42, pistol 43, presets 48–52
+
+Notes 48–52 coming *in* from any MIDI device call the presets, so a pad controller works as a backup.
+**Settings → Sound** picks the speakers, headphones or audio interface the app plays through.
+
 ## Recording
 
 - "Takes start from track 1" counts in 3-2-1 and starts the playlist with the take; N / P switch on the beat.
