@@ -59,7 +59,9 @@ test("fists: both hands closed count as fists, one hand doesn't", () => {
   show([hand("L"), hand("R", POSES.fist)]);
   assert.equal(r.fists(now()), false);
   assert.equal(r.pose("R", now()), "fist");
-  show([hand("L", POSES.fist), hand("R", POSES.fist)]);
+  show([hand("L", POSES.fist), hand("R", POSES.fist)], 0.4);
+  assert.equal(r.fists(now()), false, "a short squeeze (a pinch shut) is not a record stop");
+  show([hand("L", POSES.fist), hand("R", POSES.fist)], 0.5);
   assert.equal(r.fists(now()), true);
   show([hand("L"), hand("R")]);
   assert.equal(r.fists(now()), false);

@@ -20,9 +20,9 @@ export const PAD_FINGERS = [12, 16, 20];
 export const PADS = { L: { 12: "BASS", 16: "CRUSH", 20: "HI-HAT" }, R: { 12: "ROLL", 16: "OCTAVES", 20: "SIREN" } };
 export const HOLD_PADS = new Set(["BASS", "CRUSH", "ROLL", "OCTAVES", "SIREN"]);
 export const isHoldPad = (side, finger) => HOLD_PADS.has(PADS[side][finger]);
-const PAD_ON = 0.28, PAD_OFF = 0.45;           // thumb-to-fingertip gap / palm length to hit / release a pad
-// ring + pinky are harder to touch tip-to-tip (and the thumb hides their tips from the camera): looser per finger
-const PAD_ON_F = { 12: PAD_ON, 16: 0.36, 20: 0.36 }, PAD_OFF_F = { 12: PAD_OFF, 16: 0.52, 20: 0.52 };
+// thumb-to-fingertip gap / palm length to hit / release a pad, per finger. Measured on real takes: a touch reads
+// 0.2 - 0.5 (the thumb hides the fingertip from the camera, so the tracker guesses), a relaxed hand over 0.9.
+const PAD_ON_F = { 12: 0.52, 16: 0.4, 20: 0.4 }, PAD_OFF_F = { 12: 0.72, 16: 0.58, 20: 0.58 };
 const PAD_CLEAR = 0.75;                        // a pad fires only when the thumb is clearly nearer it than the others
 const PAD_SWITCH = 0.2;                        // s after a hold pad starts in which a clearly nearer finger takes over
 // Finger pistol: bend the index down, or snap it onto the folded middle finger. Measured against the palm, so distance
@@ -35,8 +35,11 @@ const PISTOL_OUT = 1.4;                            // ... above this = index poi
 const PISTOL_CURL = 1.05, PISTOL_CURL_LOOSE = 1.25;   // folded = tip nearer the wrist than its middle joint (x slack)
 const PISTOL_FRAMES = 2, PISTOL_COOLDOWN = 0.75;
 const PISTOL_PAD_CLEAR = 0.38;                   // thumb this far from the ring / pinky tips: not a pad touch, so it can be a gun
+const PISTOL_PINCH_CLEAR = 0.55;                 // thumb at least this far from the index tip, or it is a pinch
 const PISTOL_ARM = 0.9;                          // s the gun stays armed after the pose was last seen (the shot bends the index)
-export const FIST_FRAMES = 4;                    // tracked frames a fist must last to count
+// A hand counts as a fist after FIST_QUICK s (Shift, freezing the pinch). Two fists stop the record only after
+// FIST_HOLD s: a pinch squeezed fully shut looks just like a fist, and pinching both hands must not stop the song.
+export const FIST_QUICK = 0.12, FIST_HOLD = 0.7;
 // A lone hand's side is a running vote (see assignSides): a true running mean for the first SIDE_WINDOW frames, then a
 // slow moving average; the side flips only past a small hysteresis.
 const SIDE_WINDOW = 25, SIDE_HYST = 0.1;
@@ -68,15 +71,16 @@ export function handInfo({ lm, wl, label, score = 0 }, toCanvas) {
   const reach = D(0, 8) / D(0, 5);               // index tip to wrist / index knuckle to wrist: ~1.9 straight, ~1.1 bent
   const indexOut = reach > PISTOL_OUT && D(0, 8) > 1.05 * D(0, 6);
   // the pose: grip + index out, and the thumb not on the ring / pinky tip (those are drum pads with the others folded)
-  const pistol = curled && indexOut && Math.min(tipGap[16], tipGap[20]) > PISTOL_PAD_CLEAR;
+  // ... and not on the index tip either: that is a pinch made with the other fingers folded, not a gun
+  const pistol = curled && indexOut && Math.min(tipGap[16], tipGap[20]) > PISTOL_PAD_CLEAR && tipGap[8] > PISTOL_PINCH_CLEAR;
   // trigger: index tip onto the folded middle finger (gap relative to the palm), or the index bent down
   const unit = wl ? palmLen : size;
   const trig = Math.min(D(8, 10), D(8, 11), D(8, 12)) / unit;
-  const pulled = trig < PISTOL_ON || reach < PISTOL_BENT;
+  const bent = reach < PISTOL_BENT, pulled = trig < PISTOL_ON || bent;
   // fist: every fingertip curled back to the palm (closer to the wrist than its own knuckle). A closed pinch doesn't
   // count: the index points forward, so its tip stays well past the knuckle.
   const fist = [8, 12, 16, 20].every(f => D(0, f) < 1.1 * D(0, f - 3));
-  return { thumb, index, palm, size, tipGap, tips, curled, pistol, trig, pulled, indexOut, fist, label, labelScore: score, wl };
+  return { thumb, index, palm, size, tipGap, tips, curled, pistol, trig, pulled, bent, indexOut, fist, label, labelScore: score, wl };
 }
 
 // One Euro filter: heavy smoothing when still (kills jitter), light when moving fast (no lag).
@@ -117,11 +121,11 @@ export function createRecognizer({ toCanvas, width, isHold = isHoldPad, classify
   const sides = { L: { hand: null, seen: -1, f: null }, R: { hand: null, seen: -1, f: null } };
   const alive = (k, now) => sides[k].hand && now - sides[k].seen < LOST_GRACE ? sides[k].hand : null;
 
-  // MediaPipe's handedness label assumes a mirrored image; our detector input isn't, so by default its "Left" is
-  // the user's right hand. Learn the actual mapping whenever both hands are on screen (positions are unambiguous
-  // then), and remember it between sessions so a camera that already mirrors gets fixed for good.
-  // flipVote > 0: the "Left" label = the user's right hand.
-  const sideFromLabel = l => (l === "Left") === (flipVote >= 0) ? "R" : "L";
+  // The tracker labels each hand "Left" or "Right". On the cameras measured so far that is the player's own left and
+  // right, so that is what is assumed until known better. The actual mapping is learned whenever both hands are on
+  // screen (positions are unambiguous then) and remembered between sessions, so a camera that mirrors is handled too.
+  // flipVote > 0: the "Left" label = the player's right hand.
+  const sideFromLabel = l => (l === "Left") === (flipVote > 0) ? "R" : "L";
 
   // A lone hand's side is a running vote, not a per-frame guess: the handedness label wobbles when the hand turns
   // sideways or shows its back (common mid-pinch), so one bad frame must never flip speed <-> filter.
@@ -184,7 +188,7 @@ export function createRecognizer({ toCanvas, width, isHold = isHoldPad, classify
   function updateSide(k, h, now, events) {
     if (!h) return;
     const s = sides[k];
-    if (!s.f || now - s.seen > LOST_GRACE) { s.f = makeFilters(); s.pad = null; s.held = undefined; s.fistN = 0; s.freeze = 0; s.p = null; s.cls = 0; }   // a returning hand starts fresh
+    if (!s.f || now - s.seen > LOST_GRACE) { s.f = makeFilters(); s.pad = null; s.held = undefined; s.fistT = null; s.freeze = 0; s.p = null; s.cls = 0; }   // a returning hand starts fresh
     const cls = poseClass(s, h);
     const isFist = cls === null ? h.fist : cls === "fist";
     const gunPose = cls === null ? h.pistol : cls === "gun" && h.indexOut;
@@ -197,18 +201,20 @@ export function createRecognizer({ toCanvas, width, isHold = isHoldPad, classify
     // is gets guessed from the tracker's handedness label, and that label is unreliable for a finger gun (the hand is
     // turned sideways), so a lone right hand is often taken for the left.
     const gunHand = k === "R" || lone.side === k;
-    const ps = s.pistol ||= { armedUntil: 0, last: 0, low: 0, cocked: false };
-    if (gunHand && gunPose) { ps.armedUntil = now + PISTOL_ARM; if (h.trig > PISTOL_OFF) ps.cocked = true; }
+    // Cocked = the pose with the index out. The pull is the index bending; the index tip coming down onto the middle
+    // finger also counts, but only for a hand whose tip was clear of it while pointing (on some hands it never is).
+    const ps = s.pistol ||= { armedUntil: 0, last: 0, low: 0, cocked: false, clear: false };
+    if (gunHand && gunPose) { ps.armedUntil = now + PISTOL_ARM; ps.cocked = true; if (h.trig > PISTOL_OFF) ps.clear = true; }
     const armed = s.armed = gunHand && now < ps.armedUntil && gripped;
-    ps.low = armed && h.pulled ? ps.low + 1 : 0;
+    ps.low = armed && !gunPose && (h.bent || (ps.clear && h.trig < PISTOL_ON)) ? ps.low + 1 : 0;
     if (armed && ps.cocked && ps.low >= PISTOL_FRAMES && now - ps.last > PISTOL_COOLDOWN) {
-      ps.cocked = false; ps.last = now; events.push({ type: "shot", side: k, hand: h });
+      ps.cocked = ps.clear = false; ps.last = now; events.push({ type: "shot", side: k, hand: h });
     }
     if (armed) s.freeze = now + FREEZE_TIME;            // the trigger pull moves the index: don't let it shift speed / filter
 
     // pads: thumb touching the middle / ring / pinky tip (and clearly closer to it than to the index tip)
     const tap = f => { if (!isHold(k, f)) events.push({ type: "tap", side: k, finger: f, pos: h.tips[f] }); };   // holds are read from sides[k].pad
-    s.fistN = isFist ? (s.fistN || 0) + 1 : 0;
+    s.fistT = isFist ? s.fistT ?? now : null;         // since when it has been a fist
     if (isFist) s.freeze = now + FREEZE_TIME;            // a fist moves every finger: hold speed / filter / crush still
     if (cls !== null) {                                  // trained: the classifier says which pad, if any
       const want = cls.startsWith("pad") ? +cls.slice(3) : null;
@@ -263,9 +269,11 @@ export function createRecognizer({ toCanvas, width, isHold = isHoldPad, classify
   function pose(k, now) {
     const s = sides[k];
     if (!alive(k, now)) return "absent";
-    return s.fistN >= FIST_FRAMES ? "fist" : s.pad ? "pad" + s.pad : s.armed ? "gun" : "free";
+    return fistFor(k, now) >= FIST_QUICK ? "fist" : s.pad ? "pad" + s.pad : s.armed ? "gun" : "free";
   }
-  const fists = now => !!alive("L", now) && !!alive("R", now) && sides.L.fistN >= FIST_FRAMES && sides.R.fistN >= FIST_FRAMES;
+  // how long hand k has been a fist, in seconds (0: it isn't one, or it is away)
+  const fistFor = (k, now) => alive(k, now) && sides[k].fistT != null ? now - sides[k].fistT : 0;
+  const fists = now => fistFor("L", now) >= FIST_HOLD && fistFor("R", now) >= FIST_HOLD;
 
-  return { sides, alive, update, pose, fists, loneSide: () => lone.side };
+  return { sides, alive, update, pose, fists, fistFor, loneSide: () => lone.side };
 }

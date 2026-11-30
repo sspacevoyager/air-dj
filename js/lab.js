@@ -56,16 +56,31 @@ export function cueAt(g, { cues, secs }, t) {
   if (g.kind === "none") return { text: g.say, on: true, left: secs - t };
   if (g.kind === "tap") {
     if (cur && t - cur.from < 0.5) return { text: "NOW", on: true, left: 0 };
-    return { text: next ? g.say : "Done", on: false, left: next ? next.from - t : 0 };
+    return { text: next ? "Hand open. Once, on NOW:  " + g.say : "Done", on: false, left: next ? next.from - t : 0 };
   }
   if (cur) return { text: g.kind === "steady" ? "HOLD STILL" : "HOLD", on: true, left: cur.to - t };
-  return { text: next ? (t < cues[0].from ? `Get ready: ${g.say}` : "LET GO") : "Done", on: false, left: next ? next.from - t : secs - t };
+  return { text: next ? (t < cues[0].from ? `Hand open. On HOLD:  ${g.say}` : "LET GO") : "Done", on: false, left: next ? next.from - t : secs - t };
 }
 
 // ---------------------------------------------------------------- replay
 const points = flat => flat.map(([x, y, z]) => ({ x, y, z }));
 const recognizerFor = (take, how) => createRecognizer({ toCanvas: p => [(1 - p.x) * take.view.vw, p.y * take.view.vh],
-  width: () => take.view.vw, isHold: how?.isHold || isHoldPad, classify: how?.classify || null, pinchRange: () => how?.pinch || null });
+  width: () => take.view.vw, isHold: how?.isHold || isHoldPad, classify: how?.classify || null, pinchRange: () => how?.pinch || null,
+  flipVote: how?.flipVote ?? 0 });
+
+// What these takes show about the tracker's "Left" / "Right" labels on this camera: every frame with both hands is a
+// vote (the hand on the left of the mirrored picture is the left hand). > 0: "Left" means the player's right hand,
+// < 0: their left, as createRecognizer's flipVote. The live app learns the same thing while it runs; replays must
+// know it from the first frame, or one-hand takes are scored on the wrong hand.
+export function flipOf(takes) {
+  let vote = 0;
+  for (const t of takes) for (const f of t.frames) {
+    if (f.hands.length !== 2 || !f.hands[0].label || f.hands[0].label === f.hands[1].label) continue;
+    const leftOnScreen = f.hands[0].lm[9][0] > f.hands[1].lm[9][0] ? f.hands[0] : f.hands[1];   // (the camera picture is unmirrored)
+    vote += leftOnScreen.label === "Right" ? 1 : -1;
+  }
+  return Math.max(-30, Math.min(30, vote));
+}
 const seenIn = f => f.hands.map(h => ({ lm: points(h.lm), wl: h.wl && points(h.wl), label: h.label, score: h.score }));
 // Run a take through a fresh recognizer. how: { isHold, classify, pinch } as createRecognizer takes them (a trained
 // model's classify and pinch ranges, or nothing for the built-in rules). Returns one entry per frame:
@@ -97,7 +112,9 @@ export function scoreTake(g, take, timeline) {
   const wantPose = g.kind !== "steady" && g.finger ? "pad" + g.finger : null;
   const active = f => g.fists ? f.fists : wantPose ? f[g.side] === wantPose : false;
   const mine = e => g.shot ? e.type === "shot" : e.type === "tap" && e.side === g.side && e.finger === g.finger;
-  const inCue = t => take.cues.some(c => t >= c.from - TAP_EARLY && t < c.to + REACT);
+  // the asked gesture made early, while still reading what to do, isn't a mistake: the lead-in is not judged for it
+  const lead = take.cues[0]?.from ?? 0;
+  const inCue = t => t < lead || take.cues.some(c => t >= c.from - TAP_EARLY && t < c.to + REACT);
 
   // anything that fired and wasn't asked for: other taps and shots, other pads coming on, fists coming on
   let prev = { L: "absent", R: "absent", fists: false };
@@ -128,7 +145,6 @@ export function scoreTake(g, take, timeline) {
       const until = take.cues[i + 1]?.from ?? take.secs;   // the "let go" stretch after this cue, minus reaction time
       offFrames.push(...timeline.filter(f => f.t >= c.to + REACT && f.t < until).map(f => +active(f)));
     });
-    offFrames.push(...timeline.filter(f => f.t < take.cues[0].from - 0.2 && f.t > 0.5).map(f => +active(f)));
     res.held = mean(heldShares); res.falseOn = mean(offFrames) ?? 0; res.wrongHand = mean(wrong);
   } else if (g.kind === "tap") {
     const taps = timeline.flatMap(f => f.events.filter(mine).map(() => f.t)), used = new Set();
@@ -189,6 +205,7 @@ export function describe(s) {
 
 // Score a set of takes: [{ g, takes, results, summary }] for every gesture in the catalogue.
 export function report(gestures, takes, how) {
+  how = { ...how, flipVote: how?.flipVote ?? flipOf(takes) };
   return gestures.map(g => {
     const mine = takes.filter(t => t.gesture === g.id);
     const results = mine.map(t => scoreTake(g, t, replay(t, how)));
@@ -216,13 +233,13 @@ export function validTake(t) {
 // frames it never saw. Tap takes are left out (a tap is too short to label by its cue).
 const KEEP_BACK = 0.75, PER_CLASS = 700;
 export function trainingSet(gestures, takes) {
-  const out = { train: [], check: [] };
+  const out = { train: [], check: [] }, flipVote = flipOf(takes);
   for (const take of takes) {
     const g = gestures.find(x => x.id === take.gesture);
     if (!g || (g.kind === "tap" && !g.shot)) continue;
-    const r = recognizerFor(take), first = take.cues[0]?.from ?? 0;
+    const r = recognizerFor(take, { flipVote }), first = take.cues[0]?.from ?? 0;
     const inOn = t => take.cues.some(c => t >= c.from + REACT && t < c.to);
-    const inOff = t => (t > 0.5 && t < first - 0.2) || take.cues.some((c, i) => t >= c.to + REACT && t < (take.cues[i + 1]?.from ?? take.secs));
+    const inOff = t => take.cues.some((c, i) => t >= c.to + REACT && t < (take.cues[i + 1]?.from ?? take.secs));
     for (const f of take.frames) {
       const got = r.update(seenIn(f), f.t), alone = f.hands.length === 1;
       for (const k of ["L", "R"]) {
@@ -246,9 +263,9 @@ export function trainingSet(gestures, takes) {
 // This player's own pinch range per hand, from their "pinching only" takes: { L: [closed, open], R: [...] }, a hand
 // missing when it wasn't seen enough or the numbers look wrong.
 export function pinchRanges(takes) {
-  const gaps = { L: [], R: [] };
+  const gaps = { L: [], R: [] }, flipVote = flipOf(takes);
   for (const take of takes.filter(t => t.gesture === "pinch")) {
-    const r = recognizerFor(take);
+    const r = recognizerFor(take, { flipVote });
     for (const f of take.frames) { const got = r.update(seenIn(f), f.t); for (const k of ["L", "R"]) if (got[k]) gaps[k].push(got[k].tipGap[8]); }
   }
   const out = {};

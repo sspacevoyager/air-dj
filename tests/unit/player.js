@@ -4,9 +4,9 @@ import { hand, POSES } from "./hand-model.js";
 
 export const GESTURES = catalogue();
 const FPS = 30, SHAKE = 0.002;
-// This player's thumb stops short of the fingertips (half a palm away: the rules want about a third), their
+// This player's thumb stops well short of the fingertips (0.8 of a palm away: the rules want about half), their
 // tracker jitters by a couple of millimetres, and their pinch only goes from 0.45 to 0.95 palm lengths.
-export const REACH = 0.5;
+export const REACH = 0.8;
 const pinching = t => POSES.pinch(0.7 + 0.25 * Math.sin(t * 2.5));
 function poseFor(g, t, on, into) {
   const both = (l, r) => [hand("L", l, null, SHAKE), hand("R", r, null, SHAKE)];

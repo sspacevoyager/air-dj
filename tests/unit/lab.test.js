@@ -29,7 +29,7 @@ test("catalogue: every pad of both hands, fists, the gun, and the quiet takes", 
 
 test("cues: a hold take says get ready, hold, let go; a tap take flashes NOW", () => {
   const g = G("R12"), plan = cuesFor(g);
-  assert.match(cueAt(g, plan, 0.5).text, /Get ready/);
+  assert.match(cueAt(g, plan, 0.5).text, /Hand open\. On HOLD/);
   assert.deepEqual([cueAt(g, plan, 2.1).text, cueAt(g, plan, 2.1).on], ["HOLD", true]);
   assert.equal(cueAt(g, plan, 4.6).text, "LET GO");
   const tap = G("L20");
@@ -60,7 +60,7 @@ test("a hold that flickers and one that is missed show up as drops and misses", 
 test("a hold that never lets go is reported as stuck on", () => {
   const g = G("fists"), r = score(g, makeTake(g, t => t > 1.5 ? [hand("L", POSES.fist), hand("R", POSES.fist)] : [hand("L"), hand("R")]));
   assert.equal(r.caught, 4);
-  assert.ok(r.falseOn > 0.8, `falseOn ${r.falseOn}`);
+  assert.ok(r.falseOn > 0.9, `falseOn ${r.falseOn}`);
   assert.equal(summarize(g, [r]).grade, "poor");
 });
 

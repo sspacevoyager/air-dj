@@ -47,7 +47,7 @@ export const POSES = {
 };
 
 // One tracked hand as the recognizer takes it: { lm, wl, label, score }. side "L" / "R" is the player's hand; at is
-// where its wrist sits in the (unmirrored) camera picture, 0..1. The tracker calls the player's right hand "Left".
+// where its wrist sits in the (unmirrored) camera picture, 0..1. The tracker's label is the player's own side.
 // shake: metres of random jitter on every point (a real tracker is never perfectly still).
 let seed = 7;
 const noise = () => { let v = 0; for (let i = 0; i < 4; i++) { seed = (seed * 1664525 + 1013904223) >>> 0; v += seed / 2 ** 32 - 0.5; } return v; };
@@ -58,7 +58,7 @@ export function hand(side, pose = POSES.open, at = null, shake = 0) {
   const SY = 1.8, SX = SY * 720 / 1280;          // metres -> fraction of a 1280x720 picture
   return {
     wl: world, lm: world.map(p => ({ x: cx + p.x * SX, y: cy + p.y * SY, z: p.z })),
-    label: side === "R" ? "Left" : "Right", score: 0.95,
+    label: side === "R" ? "Right" : "Left", score: 0.95,
   };
 }
 

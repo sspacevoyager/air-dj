@@ -26,7 +26,7 @@ import { Muxer, StreamTarget } from "../vendor/mp4-muxer.mjs";
 import { openaiKey, loadSubs, cachedSubs, lineAt, wrap } from "./subtitles.js";
 import { store, fmtTime, clamp, norm } from "./util.js";
 import { createRecognizer, dist, PADS } from "./gestures.js";
-import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, teach, classifyWith, TAKE_VERSION } from "./lab.js";
+import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, teach, classifyWith, flipOf, TAKE_VERSION } from "./lab.js";
 import { validModel } from "./classifier.js";
 import { run as dbRun } from "./db.js";
 import { createPresets } from "./presets.js";
@@ -1733,6 +1733,10 @@ let lastLog = 0, lastVals = "", lastT = 0, lastVideoTime = -1, lastTrackMs = -1e
 // checked at most TRACK_HZ times a second (the smoothing filters fill the frames in between), which roughly halves the
 // load and keeps drawing and recording smooth.
 const TRACK_HZ = 30;
+// A hint when the player is too close: a hand's palm longer than TOO_CLOSE of the picture's width, or any part of a
+// hand outside it, in more than CRAMPED of the recent tracked frames (hands at the edge are tracked badly or lost).
+const TOO_CLOSE = 0.22, CRAMPED = 0.3;
+let crampedShare = 0;
 const perf = { frames: 0, tracks: 0, t0: 0, fps: 0 };
 function updatePerf(nowMs) {                     // frames drawn / hand checks per second, shown under the status
   perf.frames++;
@@ -1834,6 +1838,10 @@ function frame(nowMs) {
     const seen = res.landmarks.map((lm, i) => ({ lm, wl: res.worldLandmarks?.[i],
       label: res.handedness?.[i]?.[0]?.categoryName, score: res.handedness?.[i]?.[0]?.score }));
     const { L, R, events } = hands.update(seen, now);
+    // how often lately a hand was partly outside the picture or very large in it: the player stands too close
+    const cramped = seen.some(h => h.lm.some(p => p.x < 0.02 || p.x > 0.98 || p.y < 0.02 || p.y > 0.98)
+                                || Math.hypot(h.lm[0].x - h.lm[9].x, (h.lm[0].y - h.lm[9].y) * video.videoHeight / video.videoWidth) > TOO_CLOSE);
+    crampedShare += 0.04 * (+cramped - crampedShare);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
     moved(motion.update(L && { x: L.palm[0], y: L.palm[1], size: L.size }, R && { x: R.palm[0], y: R.palm[1], size: R.size }, now), now);
     for (const e of events) {
@@ -1868,7 +1876,7 @@ function frame(nowMs) {
   const octY = octHeld && !sirenHeld ? right.palm[1] / CAM_H : keyOct ? mouseY : null;
   state.octOn = octY !== null && !!oct;
   if (octY !== null) state.oct = pickStep(norm(octY, HOLD_LOW, HOLD_HIGH), state.oct, OCT_STEPS.length, HOLD_HYST);
-  // record stop: both hands in fists for FIST_FRAMES frames (or T held)
+  // record stop: both hands held as fists (or T held)
   const fists = keyBrake || hands.fists(now);
   trackHands(left, right, now);
   if (fists && !brake) startBrake();
@@ -1968,7 +1976,8 @@ function frame(nowMs) {
   drawLab(now);
   drawPresets(pre, shift, left);
   drawSubtitles();
-  if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
+  if (crampedShare > CRAMPED) label(W / 2, CAM_H - 110, "", "Your hands leave the picture: move back a little", 30);
+  else if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
   g.restore();
 
   // log
@@ -2119,8 +2128,8 @@ canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRe
 const presets = createPresets();
 // where the song is, in beats (on its own beat grid; by the clock when nothing with a tempo plays)
 const beatNow = () => source && tracks[idx]?.grid ? (songPos - tracks[idx].grid.phase) * bpm / 60 : performance.now() / 1000 * bpm / 60;
-// (2 tracked frames of fist: quicker than a record stop needs, so Shift is in place before the right hand moves)
-const shiftHeld = now => !!alive("L", now) && sides.L.fistN >= 2 && !!alive("R", now) && hands.pose("R", now) !== "fist";
+// (a fist counts for Shift much sooner than two fists count as a record stop: see FIST_QUICK / FIST_HOLD)
+const shiftHeld = now => hands.pose("L", now) === "fist" && !!alive("R", now) && hands.pose("R", now) !== "fist";
 const bound = what => presets.list.find(p => p.bind === what);
 const pressBound = what => { const p = bound(what); if (p) presets.press(p.id, beatNow()); };
 let shiftPad = null;                             // the right-hand pad held under Shift
@@ -2417,7 +2426,7 @@ function labFinish() {
   const take = { id: `${Date.now()}-${gest.id}`, v: TAKE_VERSION, gesture: gest.id, at: new Date().toISOString(),
                  secs: plan.secs, cues: plan.cues, view: { vw: video.videoWidth, vh: video.videoHeight }, frames };
   labTakes.push(take);
-  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take, trainedHow()))]))}`);
+  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take, { ...trainedHow(), flipVote: flipOf(labTakes) }))]))}`);
   dbRun("takes", "readwrite", s => s.put(take)).catch(err => {
     console.warn("lab:", err); status("Couldn't keep this take in the browser: export it before closing the tab.");
   });

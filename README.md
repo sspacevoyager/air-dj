@@ -88,6 +88,9 @@ Notes 48–52 coming *in* from any MIDI device call the presets, so a pad contro
   fine-tunes it.
 - MP4 (H.264 + AAC). Settings → Layout → Instagram 9:16 for 1080x1920. Aim for 30 fps or more (shown in the panel).
 
+Tips: stand far enough back that both hands stay inside the picture (the app says so when they don't), and pinch
+with thumb and index only, keeping the other fingers open: a hand squeezed shut looks like a fist to the camera.
+
 ## Gesture lab
 
 How well does it recognise *your* hands? Open **Gesture Lab** in the panel, press **All in a row** (about 4 minutes)
