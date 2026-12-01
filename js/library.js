@@ -1,30 +1,12 @@
-// Song library: every song you add is kept in this browser (IndexedDB), so it is there the next time without picking
-// the files again. Nothing is uploaded; clearing the site's data in Chrome empties it.
+// Song library: every song you add is kept in this browser (db.js), so it is there the next time without picking
+// the files again. Nothing is uploaded.
 
-const DB_NAME = "handdj", DB_VERSION = 1, STORE = "songs";
+import { run as dbRun } from "./db.js";
+
+const run = (mode, fn) => dbRun("songs", mode, fn);
 
 // A song's id: the same file added twice is one song.
 export const songId = f => `${f.name}|${f.size}|${f.lastModified}`;
-
-let opening = null;
-function db() {
-  return opening ||= new Promise((resolve, reject) => {
-    const r = indexedDB.open(DB_NAME, DB_VERSION);
-    r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: "id" });
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  }).catch(err => { opening = null; throw err; });   // a later call may try again
-}
-
-// Runs fn(store) in one transaction; resolves with fn's request result once the transaction has committed.
-async function run(mode, fn) {
-  const t = (await db()).transaction(STORE, mode);
-  const r = fn(t.objectStore(STORE));
-  return new Promise((resolve, reject) => {
-    t.oncomplete = () => resolve(r?.result);
-    t.onerror = t.onabort = () => reject(t.error || new Error("library transaction failed"));
-  });
-}
 
 // a stored record back as a song: { id, file, added }
 const toSong = rec => ({

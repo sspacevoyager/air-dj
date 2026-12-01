@@ -106,6 +106,11 @@ table.help th { text-align: left; color: var(--gold); font-weight: normal; paddi
 table.help td { padding: 4px 6px; border-bottom: 1px solid rgba(0,0,0,.35); }
 table.help td:first-child { color: var(--muted); }
 p.keys { line-height: 2; }
+#labTable tr { cursor: pointer; }
+#labTable td:last-child { color: var(--muted); }
+#labTable td.good { color: var(--lcd); } #labTable td.shaky { color: var(--gold); } #labTable td.poor { color: var(--warn); }
+#labTable .x { margin-left: 6px; visibility: hidden; } #labTable tr:hover .x { visibility: visible; }
+#labRec.on { background: linear-gradient(#f0493e, #a51d15); color: #fff; }
 
 /* ---- the take preview */
 #syncDlg { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.75); display: flex; align-items: center; justify-content: center; padding: 16px; }
@@ -118,3 +123,14 @@ p.keys { line-height: 2; }
 #syncDlg #syncInfo { color: var(--muted); font-size: 13px; margin-left: auto; }
 #syncDlg #syncAutoMsg { color: var(--muted); }
 #syncDlg input[type=range] { width: 100%; accent-color: var(--gold); }
+
+/* ---- presets */
+#presetPads { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+#presetPads button { padding: 10px 4px; font-size: 13px; touch-action: none; }
+#presetPads button.on { background: linear-gradient(#54e08a, #1c8a47); color: #04140a; }
+#presetPads button.wait { animation: blink .4s steps(2) infinite; color: var(--gold); }
+
+/* ---- deck B */
+label.fader { grid-template-columns: auto 1fr auto; font-weight: bold; color: var(--gold); }
+#fade { width: 100%; accent-color: var(--gold); }
+#deckWin .row button { padding: 8px 4px; font-size: 13px; }

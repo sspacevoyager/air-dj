@@ -10,15 +10,29 @@
 //   hands           hand tracking (MediaPipe), pinch / pad / pistol / fist detection, smoothing
 //   drawing, visuals, main loop, spectrum panel    everything drawn each frame
 //   camera, controls    camera start, keyboard and buttons
+//   presets         sets of effects that land on the beat: keys, panel pads, Shift gestures (presets.js)
+//   two decks       deck B in time with the playing song, the crossfader, mixing over (decks.js has the sums)
+//   moving gestures clap, swipe, scratch (motion.js watches how the hands move)
+//   outputs         MIDI out / in (midi.js) and the choice of sound device
+//   gesture lab     record takes of your gestures and see how well they are recognised (lab.js scores them)
 //   recording       takes: WebCodecs video + raw sound stems, the sync preview, MP4 export
-// Other files: subtitles.js (Whisper + translation), library.js (songs kept in the browser), demo.js (the demo
-// song), media.js (your own pictures and sounds), util.js (shared helpers), gun3d.js (the 3D pistol), worklets/
-// (audio processors).
+// Other files: gestures.js (recognising pinch, pads, fist, finger gun), lab.js (scoring recorded gestures),
+// subtitles.js (Whisper + translation), library.js and db.js (songs and takes kept in the browser), demo.js (the
+// demo song), media.js (your own pictures and sounds), util.js (shared helpers), gun3d.js (the 3D pistol),
+// worklets/ (audio processors).
 
 import { FilesetResolver, HandLandmarker, FaceDetector } from "../vendor/vision_bundle.mjs";
 import { Muxer, StreamTarget } from "../vendor/mp4-muxer.mjs";
 import { openaiKey, loadSubs, cachedSubs, lineAt, wrap } from "./subtitles.js";
-import { store, fmtTime } from "./util.js";
+import { store, fmtTime, clamp, norm } from "./util.js";
+import { createRecognizer, dist, PADS } from "./gestures.js";
+import { catalogue, cuesFor, cueAt, replay, scoreTake, summarize, describe, report, packHand, validTake, teach, classifyWith, flipOf, TAKE_VERSION } from "./lab.js";
+import { validModel } from "./classifier.js";
+import { run as dbRun } from "./db.js";
+import { createPresets } from "./presets.js";
+import { createMidi } from "./midi.js";
+import { createMotion } from "./motion.js";
+import { tempoRatio, beatError, beatNudge, fadeGains } from "./decks.js";
 import { library, songId } from "./library.js";
 import { localMedia } from "./media.js";
 import { makeDemoSong, DEMO_ID } from "./demo.js";
@@ -63,26 +77,12 @@ const LOWPASS_STEPS = [400, 800, 1600, 3200, 6400, 16000];   // last = wide open
 const FILTER_OPEN = LOWPASS_STEPS.length - 1;
 const FILTER_GLIDE = 0.06;                                    // s time constant for sliding between filter steps
 const VOL_MAX = 7, VOL_DEFAULT = 5;                             // above ~7 the soft clipper starts to distort
-const PINCH_CLOSED = 0.3, PINCH_OPEN = 1.4;    // 3D thumb-index gap / 3D palm length (wrist -> middle knuckle)
-const PINCH_CURVE = 1.3;                       // >1: values fall off faster as fingers close (1 = linear)
-const R_PINCH_OPEN = 1.1;                      // right hand (filter): fully open sooner, steps evenly spread (no curve)
 const R_STEP_HYST = 0.15;                      // right hand: fraction of a step past its edge to switch (less sticky)
-const PINCH_SMOOTH = [0.6, 0.8];               // pinch smoothing (both hands): OneEuro minCutoff, beta (lower = calmer, slower)
-const FREEZE_TIME = 0.15;                      // s the pinch values hold still after a gesture that moves the fingers
-const DEADBAND = 0.025;                        // ignore pinch wobble smaller than this (fraction of full range)
-const LOST_GRACE = 0.25;                       // s to keep a hand alive through missed detections
 const HANDS_NEAR = 0.12, HANDS_FAR = 0.80;     // hand distance / frame width
 const ECHO_LOW = 0.5, ECHO_HIGH = 0.12;        // hand height (fraction of camera area): no echo below LOW, full at HIGH
-const PAD_ON = 0.28, PAD_OFF = 0.45;           // thumb-to-fingertip gap / palm length to hit / release a pad
-// ring + pinky are harder to touch tip-to-tip (and the thumb hides their tips from the camera): looser per finger
-const PAD_ON_F = { 12: PAD_ON, 16: 0.36, 20: 0.36 }, PAD_OFF_F = { 12: PAD_OFF, 16: 0.52, 20: 0.52 };
-const PAD_CLEAR = 0.75;                        // a pad fires only when the thumb is clearly nearer it than the others
-const PAD_SWITCH = 0.2;                        // s after a hold pad starts in which a clearly nearer finger takes over
 // pistol: a shot, then the gun being cocked right after it (your recordings from assets/local, else a synth shot)
 const PISTOL_COCK_AT = 0.25;                    // s after the shot that the cock starts (its click lands ~0.15 s later)
 const PISTOL_SHOT_LEVEL = 1.0, PISTOL_COCK_LEVEL = 0.9;
-const PADS = { L: { 12: "BASS", 16: "CRUSH", 20: "HI-HAT" }, R: { 12: "ROLL", 16: "OCTAVES", 20: "SIREN" } };
-const HOLD_PADS = new Set(["BASS", "CRUSH", "ROLL", "OCTAVES", "SIREN"]);
 // Bass boost (left thumb held on the middle finger): a low shelf for weight, a punch around the kick's fundamental,
 // a cut in the low mids so the bass stands apart instead of turning to mud, and GRIT: the bass band alone driven into
 // saturation and mixed back in. Its overtones (100-900 Hz) are what laptop and phone speakers can actually play, so the
@@ -134,7 +134,7 @@ const THROW_BOOST = 1.5, THROW_MIN = 1800;         // the window leaves faster t
 const THROW_GRAVITY = 2600, THROW_SPIN = 10;       // px/s² pulling it down; most rad/s of spin
 // Record stop (both hands in fists, held): the song slows to a stop like a turntable, pitch falling with it, stays
 // stopped while held, and spins back up when the hands open. A fist = all four fingertips curled back to the palm.
-const BRAKE_TIME = 0.9, SPINUP_TIME = 0.3, FIST_FRAMES = 4;   // s to stop; s to get back to speed; frames to confirm
+const BRAKE_TIME = 0.9, SPINUP_TIME = 0.3;       // s to stop; s to get back to speed
 // Beat roll (right thumb held on the middle fingertip): the song repeats a slice of itself, and the slice gets
 // shorter every ROLL_BEATS_PER_STEP beats you keep holding, so the repeats speed up into a build. Let go: the song
 // drops back in exactly where it would have been (it kept playing silently underneath).
@@ -146,23 +146,10 @@ const ROLL_FADE = 0.006;                       // s crossfade in/out of the roll
 // high = 4-BIT; letting go turns it off.
 const CRUSH_STEPS = [{ name: "OFF", bits: 16, rate: 192000 }, { name: "8-BIT", bits: 8, rate: 16000 },
                      { name: "6-BIT", bits: 6, rate: 8000 }, { name: "4-BIT", bits: 4, rate: 5000 }];
-// Finger pistol (right hand; or whichever hand is alone on screen): make a finger gun (index out, the other fingers folded), then pull the trigger:
-// bend the index down, or snap it onto the folded middle finger. Measured against the palm, so distance to the camera
-// doesn't matter. The grip is forgiving: the middle finger must be folded and one of ring / pinky too, the other only
-// loosely, and the thumb can be up or resting on the middle finger. The trigger has to stay pulled for PISTOL_FRAMES
-// frames, and the index has to straighten again before the next shot. PISTOL_COOLDOWN covers the cock.
-const PISTOL_ON = 0.38, PISTOL_OFF = 0.55;         // index-tip-to-middle-finger gap (/ palm) that fires / re-arms
-const PISTOL_BENT = 1.3;                           // index tip-to-wrist / knuckle-to-wrist below this = trigger pulled
-const PISTOL_OUT = 1.4;                            // ... above this = index pointing out (straight is ~1.9)
-const PISTOL_CURL = 1.05, PISTOL_CURL_LOOSE = 1.25;   // folded = tip nearer the wrist than its middle joint (x slack)
-const PISTOL_FRAMES = 2, PISTOL_COOLDOWN = 0.75;
-const PISTOL_PAD_CLEAR = 0.38;                   // thumb this far from the ring / pinky tips: not a pad touch, so it can be a gun
-const PISTOL_ARM = 0.9;                          // s the gun stays armed after the pose was last seen (the shot bends the index)
+// (the finger pistol's and the pads' recognition settings are in gestures.js)
 
 const $ = id => document.getElementById(id);
 const canvas = $("c"), g = canvas.getContext("2d"), video = $("v");
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
-const norm = (x, lo, hi) => clamp((x - lo) / (hi - lo), 0, 1);
 const status = s => { $("status").textContent = s; };
 
 // ---------------------------------------------------------------- terminal
@@ -246,6 +233,8 @@ async function setupAudio() {
   gain.connect(master);
   songIn = ctx.createGain();                     // where the song (and the beat roll) enter the chain
   songGain = ctx.createGain(); songGain.connect(songIn);   // muted while a beat roll plays over it
+  fadeA = ctx.createGain(); fadeA.connect(songGain);        // the crossfader's side of deck A (decks section)
+  fadeB = ctx.createGain(); fadeB.gain.value = 0; fadeB.connect(songIn);
   if (shifterOk) try { oct = makeOctaves(); } catch (err) { oct = null; console.warn("octaves unavailable:", err); }
   if (oct) {                                     // the song waits for the octave voices
     const wait = ctx.createDelay(0.2); songDelay = OCT_LATENCY / ctx.sampleRate; wait.delayTime.value = songDelay;
@@ -405,6 +394,16 @@ function hiss(type, freq, t, dur, peak, q = 0.8, out = padBus) {
 }
 const SOUNDS = {
   "HI-HAT": t => hiss("highpass", 7500, t, 0.07, 0.6),
+  // presets: the hit of a drop (a deep boom under a crash), and a noise sweep rising for dur seconds into it
+  CLAP: t => { for (const d of [0, 0.011, 0.023]) hiss("bandpass", 1400, t + d, 0.18, 0.9, 1.1); hiss("highpass", 6000, t, 0.9, 0.35); },
+  IMPACT: t => { tone("sine", 120, 32, t, 1.1, 1.6); hiss("highpass", 5000, t, 1.6, 0.5); hiss("lowpass", 900, t, 0.5, 0.9); },
+  RISER: (t, dur) => {
+    const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), a = ctx.createGain();
+    src.buffer = noise; src.loop = true; f.type = "bandpass"; f.Q.value = 2.5;
+    f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(9000, t + dur);
+    a.gain.setValueAtTime(0, t); a.gain.linearRampToValueAtTime(0.45, t + dur * 0.95); a.gain.linearRampToValueAtTime(0, t + dur);
+    src.connect(f); f.connect(a); a.connect(padBus); src.start(t); src.stop(t + dur + 0.05); src.onended = () => a.disconnect();
+  },
   // pistol cock right after each shot (recording; nothing until it has loaded)
   RELOAD: t => { if (cockBuf) playSample(cockBuf, t, PISTOL_COCK_LEVEL); },
   GUNSHOT: t => {
@@ -684,8 +683,8 @@ async function play(i, offset = null, { immediate = false } = {}) {
   source.buffer = buf;
   source.playbackRate.value = state.speed;
   const sg = ctx.createGain(); sg.gain.setValueAtTime(0, at); sg.gain.linearRampToValueAtTime(1, at + SWITCH_FADE);
-  source.connect(sg); sg.connect(songGain); source.__g = sg;
-  source.onended = () => { sg.disconnect(); if (my === token) play(idx + 1, 0, { immediate: true }); };   // song finished: on to the next one
+  source.connect(sg); sg.connect(fadeA); source.__g = sg;
+  source.onended = () => { sg.disconnect(); if (my === token) { if (deckB) takeOver(); else play(idx + 1, 0, { immediate: true }); } };   // song finished: deck B takes over, else on to the next one
   offset = clamp(offset, 0, Math.max(0, buf.duration - 0.05));
   source.start(at, offset);
   songPos = offset; lastAudioT = at;              // the song's clock starts when it really starts
@@ -1052,7 +1051,8 @@ function renderPlaylist() {
     sub.className = "sub " + (t.sub || ""); sub.textContent = $("subs").checked ? SUB_LABEL[t.sub] || "" : "";
     if (t.sub === "error" && t.subError) sub.title = t.subError;   // hover the "subs failed" tag for the reason
     li.append(name, sub);
-    if (!isPlaying(i)) li.append(rowButton("x", "✕", "Remove from the playlist", () => removeTrack(i)));
+    if (started && !isPlaying(i) && deckB?.track !== t) li.append(rowButton("add", "B", "Load on deck B, in time with the playing song", () => loadB(t)));
+    if (!isPlaying(i) && deckB?.track !== t) li.append(rowButton("x", "✕", "Remove from the playlist", () => removeTrack(i)));
     if (i === idx && started) li.className = "on";
     li.onclick = () => {
       if (started) play(i);
@@ -1082,7 +1082,7 @@ function addToPlaylist(list) {
   return fresh.length;
 }
 function removeTrack(i) {
-  if (isPlaying(i)) return;                      // the song you hear stays (switch to another one first)
+  if (isPlaying(i) || deckB?.track === tracks[i]) return;   // the songs you hear stay (switch to another one first)
   tracks.splice(i, 1);
   if (i < idx || idx >= tracks.length) idx = Math.max(0, idx - 1);
   savePlaylist(); renderPlaylist();
@@ -1228,7 +1228,7 @@ function applyAudio() {
     oct.send.gain.setTargetAtTime(on ? st.echo : 0, t, tc);           // echo tails ring out after release
     const echoT = clamp(OCT_ECHO_BEATS / beatHz(), 0.05, 3.9);
     oct.dl.delayTime.setTargetAtTime(echoT, t, 0.05); oct.dr.delayTime.setTargetAtTime(echoT, t, 0.05);
-    songGain.gain.setTargetAtTime(roll ? 0 : on ? st.duck : 1, t, 0.05);
+    songGain.gain.setTargetAtTime(roll || scratch ? 0 : on ? st.duck : 1, t, 0.05);
   }
   if (crusher) {
     const c = CRUSH_STEPS[state.crush];
@@ -1287,174 +1287,23 @@ let crop = { s: 1, x0: 0, y0: 0 };
 function toCanvas(p) {                       // mirrored, cover-cropped
   return [(1 - p.x) * video.videoWidth * crop.s - crop.x0, p.y * video.videoHeight * crop.s - crop.y0];
 }
-const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
-
-const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-
-// Pinch uses MediaPipe's metric 3D world landmarks: independent of distance to camera,
-// unaffected by the hand tilting toward the lens, and still valid when the wrist is cropped off.
-function handInfo(lm, wl, hd) {
-  const thumb = toCanvas(lm[4]), index = toCanvas(lm[8]), palm = toCanvas(lm[9]);
-  const size = Math.max(dist(toCanvas(lm[5]), toCanvas(lm[17])), dist(toCanvas(lm[0]), palm)) + 1e-6;  // on-screen hand size
-  const palmLen = wl ? d3(wl[0], wl[9]) + 1e-6 : 0;
-  const gap = f => wl ? d3(wl[4], wl[f]) / palmLen : dist(thumb, toCanvas(lm[f])) / size;   // thumb tip to fingertip f
-  const tipGap = { 8: gap(8), 12: gap(12), 16: gap(16), 20: gap(20) };
-  const tips = { 12: toCanvas(lm[12]), 16: toCanvas(lm[16]), 20: toCanvas(lm[20]) };
-  // finger pistol grip: middle folded, ring or pinky folded and the other at least loosely (a fingertip nearer the
-  // wrist than its middle joint, with some slack: real finger guns rarely clench every finger)
-  const D = wl ? (i, j) => d3(wl[i], wl[j]) : (i, j) => dist(toCanvas(lm[i]), toCanvas(lm[j]));
-  const fold = (tip, pip, slack) => D(0, tip) < slack * D(0, pip);
-  const curled = fold(12, 10, PISTOL_CURL) && fold(16, 14, PISTOL_CURL_LOOSE) && fold(20, 18, PISTOL_CURL_LOOSE)
-              && (fold(16, 14, PISTOL_CURL) || fold(20, 18, PISTOL_CURL));
-  const reach = D(0, 8) / D(0, 5);               // index tip to wrist / index knuckle to wrist: ~1.9 straight, ~1.1 bent
-  const indexOut = reach > PISTOL_OUT && D(0, 8) > 1.05 * D(0, 6);
-  // the pose: grip + index out, and the thumb not on the ring / pinky tip (those are drum pads with the others folded)
-  const pistol = curled && indexOut && Math.min(tipGap[16], tipGap[20]) > PISTOL_PAD_CLEAR;
-  // trigger: index tip onto the folded middle finger (gap relative to the palm), or the index bent down
-  const unit = wl ? palmLen : size;
-  const trig = Math.min(D(8, 10), D(8, 11), D(8, 12)) / unit;
-  const pulled = trig < PISTOL_ON || reach < PISTOL_BENT;
-  // fist: every fingertip curled back to the palm (closer to the wrist than its own knuckle). A closed pinch doesn't
-  // count: the index points forward, so its tip stays well past the knuckle.
-  const fist = [8, 12, 16, 20].every(f => D(0, f) < 1.1 * D(0, f - 3));
-  return { thumb, index, palm, size, tipGap, tips, curled, pistol, trig, pulled, indexOut, fist, label: hd?.[0]?.categoryName, labelScore: hd?.[0]?.score ?? 0 };
+// Which hand is which, pinch, pads, fist and finger gun: gestures.js. What the pads and gestures do stays here.
+// "Teach my hand" (the gesture lab): a pose classifier and pinch ranges learned from the player's own takes, kept in
+// this browser. While it is switched on, the recognizer uses them in place of its built-in rules.
+let trained = null, trainedFn = null;            // { model, pinch, frames, checked }, and the model as a function
+function setTrained(t) {
+  trained = t && validModel(t.model) ? t : null;
+  trainedFn = trained && classifyWith(trained.model);
 }
-
-// One Euro filter: heavy smoothing when still (kills jitter), light when moving fast (no lag).
-class OneEuro {
-  constructor(minCutoff, beta, dCutoff = 1) { Object.assign(this, { minCutoff, beta, dCutoff, x: null, dx: null, t: 0 }); }
-  filter(v, t) {
-    const arr = Array.isArray(v) ? v : [v];
-    if (this.x === null) { this.x = arr.slice(); this.dx = arr.map(() => 0); this.t = t; return v; }
-    const dt = Math.max(1e-3, t - this.t); this.t = t;
-    const alpha = fc => 1 / (1 + 1 / (2 * Math.PI * fc * dt));
-    const ad = alpha(this.dCutoff);
-    arr.forEach((a, i) => { this.dx[i] += ad * ((a - this.x[i]) / dt - this.dx[i]); });
-    const ax = alpha(this.minCutoff + this.beta * Math.hypot(...this.dx));
-    arr.forEach((a, i) => { this.x[i] += ax * (a - this.x[i]); });
-    return Array.isArray(v) ? this.x.slice() : this.x[0];
-  }
-}
-const makeFilters = () => ({ thumb: new OneEuro(1.5, 0.007), index: new OneEuro(1.5, 0.007),
-                            palm: new OneEuro(1.5, 0.007), size: new OneEuro(1, 0),
-                            n: new OneEuro(...PINCH_SMOOTH) });
-// the right hand (pitch) has its own, more sensitive range: fully open at a gap people actually reach, and evenly spread,
-// so each filter step takes the same small change in thumb-to-index distance
-const pinchValue = (k, gap) => k === "R" ? norm(gap, PINCH_CLOSED, R_PINCH_OPEN)
-                                         : norm(gap, PINCH_CLOSED, PINCH_OPEN) ** PINCH_CURVE;
-
-const sides = { L: { hand: null, seen: -1, f: null }, R: { hand: null, seen: -1, f: null } };
-const alive = (k, now) => sides[k].hand && now - sides[k].seen < LOST_GRACE ? sides[k].hand : null;
-
-// MediaPipe's handedness label assumes a mirrored image; our detector input isn't, so by default its "Left" is
-// the user's right hand. Learn the actual mapping whenever both hands are on screen (positions are unambiguous then),
-// and remember it between sessions so a camera that already mirrors gets fixed for good.
-let flipVote = 0;                              // >0: "Left" label = user's right hand
-flipVote = +store.get("handdj.flipVote") || 0;
-const sideFromLabel = l => (l === "Left") === (flipVote >= 0) ? "R" : "L";
-
-// A lone hand's side is a running vote, not a per-frame guess: the handedness label wobbles when the hand turns
-// sideways or shows its back (common mid-pinch), so one bad frame must never flip speed <-> pitch.
-// Evidence: handedness label (weighted by confidence) + a small nudge from which half of the screen the hand is in.
-// Range -1 (right) .. +1 (left). The vote is a true running mean for the first SIDE_WINDOW frames (so early noise
-// averages out instead of locking in), then a slow moving average; the side flips only past a small hysteresis.
-const SIDE_WINDOW = 25, SIDE_HYST = 0.1;
-const lone = { side: null, ev: 0, n: 0 };
-function frameEvidence(h) {
-  let e = 0;
-  if (h.label) e += (sideFromLabel(h.label) === "L" ? 1 : -1) * clamp((h.labelScore - 0.5) * 2, 0, 1);
-  e += 0.3 * clamp((W / 2 - h.palm[0]) / (W / 2), -1, 1);    // left half of the (mirrored) screen leans "left hand"
-  return clamp(e, -1, 1);
-}
-
-// Decide which detected hand is left/right. Two hands: by screen position. One hand: continue its existing track,
-// otherwise start a new vote from this frame's evidence.
-// two readings close enough (within 2.5 hand sizes) to be the same hand
-const sameHand = (a, b) => dist(a.palm, b.palm) < 2.5 * Math.max(a.size, b.size);
-function assignSides(raw, now) {
-  if (raw.length >= 2) {
-    raw.sort((p, q) => p.palm[0] - q.palm[0]);
-    const a = raw[0], b = raw[raw.length - 1];
-    if (a.label && b.label && a.label !== b.label) {
-      const was = flipVote;
-      flipVote = clamp(flipVote + (a.label === "Right" ? 1 : -1), -30, 30);
-      if (flipVote !== was) store.set("handdj.flipVote", String(flipVote));   // only when it changed
-    }
-    lone.side = null;
-    return { L: a, R: b };
-  }
-  if (!raw.length) { lone.side = null; return {}; }
-  const h = raw[0], pl = alive("L", now), pr = alive("R", now), e = frameEvidence(h);
-  const near = p => p && sameHand(p, h);
-  // which existing track (if any) is this hand?
-  const cont = near(pl) && near(pr) ? (dist(pl.palm, h.palm) <= dist(pr.palm, h.palm) ? "L" : "R")
-             : near(pl) ? "L" : near(pr) ? "R" : null;
-  if (cont && lone.side === cont) {                                          // same lone hand: keep voting
-    lone.n++; lone.ev += (e - lone.ev) / Math.min(lone.n, SIDE_WINDOW);
-  } else if (cont) { lone.side = cont; lone.ev = cont === "L" ? 0.6 : -0.6; lone.n = SIDE_WINDOW; }   // other hand just left: trust the 2-hand split
-  else { lone.side = e >= 0 ? "L" : "R"; lone.ev = e; lone.n = 1; }          // brand-new hand
-  const thr = lone.n < 5 ? 0 : SIDE_HYST;
-  if (lone.side === "L" && lone.ev < -thr) lone.side = "R";
-  else if (lone.side === "R" && lone.ev > thr) lone.side = "L";
-  const k = lone.side, other = k === "L" ? "R" : "L", o = sides[other].hand;
-  if (o && sameHand(o, h)) sides[other].hand = null;   // no ghost of it on the other side
-  return { [k]: h };
-}
-
-function updateSide(k, h, now) {
-  if (!h) return;
-  const s = sides[k];
-  if (!s.f || now - s.seen > LOST_GRACE) { s.f = makeFilters(); s.pad = null; s.held = undefined; s.fistN = 0; s.freeze = 0; }   // a returning hand starts fresh
-  // finger pistol (right hand only): armed while the finger-gun pose is held (and a grace period, since pulling the
-  // trigger bends the index out of the pose). Fires when the trigger is pulled (index bent down or onto the middle
-  // finger); noise can't fire it because the pull has to last PISTOL_FRAMES frames, the other fingers must stay folded,
-  // and the index must straighten again (past PISTOL_OFF) before the next shot.
-  // With both hands on screen only the right one shoots. A hand alone on screen always can: which side a lone hand
-  // is gets guessed from the tracker's handedness label, and that label is unreliable for a finger gun (the hand is
-  // turned sideways), so a lone right hand is often taken for the left.
-  const gunHand = k === "R" || lone.side === k;
-  const ps = s.pistol ||= { armedUntil: 0, last: 0, low: 0, cocked: false };
-  if (gunHand && h.pistol) { ps.armedUntil = now + PISTOL_ARM; if (h.trig > PISTOL_OFF) ps.cocked = true; }
-  const armed = gunHand && now < ps.armedUntil && h.curled;
-  ps.low = armed && h.pulled ? ps.low + 1 : 0;
-  if (armed && ps.cocked && ps.low >= PISTOL_FRAMES && now - ps.last > PISTOL_COOLDOWN) {
-    ps.cocked = false; ps.last = now; shootPistol(k, h);
-  }
-  if (armed) s.freeze = now + FREEZE_TIME;            // the trigger pull moves the index: don't let it shift key/pitch
-
-  // drum pads: thumb touching middle/ring/pinky tip (and clearly closer to it than to the index tip)
-  const pads = Object.keys(PADS[k]).map(Number);
-  if (s.pad && h.tipGap[s.pad] > PAD_OFF_F[s.pad]) s.pad = null;
-  // the thumb has to be clearly nearer this fingertip than the other pad fingertips: on its way to the ring finger it
-  // brushes past the middle one, and that must not count as a middle-finger hit
-  const clearest = f => pads.every(o => o === f || h.tipGap[f] < PAD_CLEAR * h.tipGap[o]);
-  if (s.pad && HOLD_PADS.has(PADS[k][s.pad]) && now - s.padT < PAD_SWITCH) {   // a hold that just started: if the
-    const better = pads.find(f => f !== s.pad && h.tipGap[f] < PAD_ON_F[f] && clearest(f));   // thumb slid on to another
-    if (better) { s.pad = better; s.padT = now; if (!HOLD_PADS.has(PADS[k][better])) firePad(k, better, h.tips[better]); }
-  }
-  s.fistN = h.fist ? (s.fistN || 0) + 1 : 0;
-  if (h.fist) s.freeze = now + FREEZE_TIME;            // a fist moves every finger: hold key / filter / crush still
-  if (!s.pad && !armed && !h.fist) {
-    const hit = pads.filter(f => h.tipGap[f] < PAD_ON_F[f] && h.tipGap[8] > 1.8 * h.tipGap[f] && clearest(f))
-                    .sort((a, b) => h.tipGap[a] - h.tipGap[b])[0];
-    if (hit) { s.pad = hit; s.padT = now; if (!HOLD_PADS.has(PADS[k][hit])) firePad(k, hit, h.tips[hit]); }   // holds: see frame()
-  }
-  // hold speed/pitch steady while the thumb is reaching for a pad, so drumming doesn't wreck the mix
-  if (s.pad || pads.some(f => h.tipGap[f] < 0.6 && h.tipGap[8] > 1.5 * h.tipGap[f])) s.freeze = now + FREEZE_TIME;
-  const frozen = s.hand && now < (s.freeze || 0);
-
-  // backlash deadband: the value only moves once the pinch has moved more than DEADBAND, then follows without a jump
-  const fn = clamp(s.f.n.filter(pinchValue(k, h.tipGap[8]), now), 0, 1);
-  if (s.held === undefined || !s.hand) s.held = fn;
-  else if (Math.abs(fn - s.held) > DEADBAND) s.held = fn - Math.sign(fn - s.held) * DEADBAND;
-  if (fn <= 0.005 || fn >= 0.995) s.held = fn;                     // still reach the very ends
-  const thumb = s.f.thumb.filter(h.thumb, now), index = s.f.index.filter(h.index, now);
-  s.hand = { thumb, index, palm: s.f.palm.filter(h.palm, now), size: s.f.size.filter(h.size, now),
-             n: frozen ? s.hand.n : s.held,
-             tips: h.tips, gaps: h.tipGap, pad: s.pad, side: k,
-             mid: [(thumb[0] + index[0]) / 2, (thumb[1] + index[1]) / 2] };
-  s.seen = now;
-}
+try { setTrained(JSON.parse(store.get("handdj.trained") || "null")); } catch { /* a broken entry: untrained */ }
+const trainedHow = () => trainedFn && $("labUse").checked ? { classify: trainedFn, pinch: trained.pinch } : null;
+const hands = createRecognizer({
+  toCanvas, width: () => W,
+  classify: wl => trainedHow()?.classify(wl) ?? null, pinchRange: () => trainedHow()?.pinch ?? null,
+  flipVote: +store.get("handdj.flipVote") || 0,
+  onFlipVote: v => store.set("handdj.flipVote", String(v)),
+});
+const { sides, alive } = hands;
 
 // ---------------------------------------------------------------- drawing
 
@@ -1884,6 +1733,10 @@ let lastLog = 0, lastVals = "", lastT = 0, lastVideoTime = -1, lastTrackMs = -1e
 // checked at most TRACK_HZ times a second (the smoothing filters fill the frames in between), which roughly halves the
 // load and keeps drawing and recording smooth.
 const TRACK_HZ = 30;
+// A hint when the player is too close: a hand's palm longer than TOO_CLOSE of the picture's width, or any part of a
+// hand outside it, in more than CRAMPED of the recent tracked frames (hands at the edge are tracked badly or lost).
+const TOO_CLOSE = 0.22, CRAMPED = 0.3;
+let crampedShare = 0;
 const perf = { frames: 0, tracks: 0, t0: 0, fps: 0 };
 function updatePerf(nowMs) {                     // frames drawn / hand checks per second, shown under the status
   perf.frames++;
@@ -1982,14 +1835,20 @@ function frame(nowMs) {
     lastVideoTime = video.currentTime; lastTrackMs = nowMs; perf.tracks++;
     const res = landmarker.detectForVideo(video, nowMs);
     if (scene === "me" || laserOn) updateFace(nowMs);
-    const raw = [];
-    res.landmarks.forEach((lm, i) => {
-      const h = handInfo(lm, res.worldLandmarks?.[i], res.handedness?.[i]);
-      if (raw.every(o => dist(h.palm, o.palm) > 0.6 * Math.max(h.size, o.size))) raw.push(h);  // drop duplicates
-    });
-    const { L, R } = assignSides(raw, now);
+    const seen = res.landmarks.map((lm, i) => ({ lm, wl: res.worldLandmarks?.[i],
+      label: res.handedness?.[i]?.[0]?.categoryName, score: res.handedness?.[i]?.[0]?.score }));
+    const { L, R, events } = hands.update(seen, now);
+    // how often lately a hand was partly outside the picture or very large in it: the player stands too close
+    const cramped = seen.some(h => h.lm.some(p => p.x < 0.02 || p.x > 0.98 || p.y < 0.02 || p.y > 0.98)
+                                || Math.hypot(h.lm[0].x - h.lm[9].x, (h.lm[0].y - h.lm[9].y) * video.videoHeight / video.videoWidth) > TOO_CLOSE);
+    crampedShare += 0.04 * (+cramped - crampedShare);
     recMotion(L, R);                             // raw (unsmoothed) hand positions, only when tracking ran: Auto sync
-    updateSide("L", L, now); updateSide("R", R, now);
+    moved(motion.update(L && { x: L.palm[0], y: L.palm[1], size: L.size }, R && { x: R.palm[0], y: R.palm[1], size: R.size }, now), now);
+    for (const e of events) {
+      if (e.type === "shot" && shiftHeld(now)) pressBound("shot"); else if (e.type === "shot") { shootPistol(e.side, e.hand); midi.tap("shot"); }
+      else { firePad(e.side, e.finger, e.pos); midi.tap("hat"); }
+    }
+    labFrame(seen, now);
   }
   const left = alive("L", now), right = alive("R", now);
 
@@ -1997,12 +1856,16 @@ function frame(nowMs) {
   leftStep = left ? pickStep(left.n, leftStep, SPEED_STEPS.length) : NEUTRAL_SPEED;   // left hand gone: back to the original
   state.speed = SPEED_STEPS[leftStep];
   // right pinch picks a filter step the same way (one octave per step)
-  state.filterStep = right ? pickStep(right.n, state.filterStep, LOWPASS_STEPS.length, R_STEP_HYST) : FILTER_OPEN;   // hand gone: untouched
+  // (under Shift the right hand is busy with presets and scratching: the filter stays where it was)
+  if (!shiftHeld(now)) state.filterStep = right ? pickStep(right.n, state.filterStep, LOWPASS_STEPS.length, R_STEP_HYST) : FILTER_OPEN;   // hand gone: untouched
   // a hand holding crush / octaves uses its height for that, so it must not also move volume or echo
   state.bassOn = keyBass || (!!left && sides.L.pad === 12);   // bass boost: left thumb held on the middle finger
   const crushHeld = !!left && sides.L.pad === 16;
-  const octHeld = !!right && (sides.R.pad === 16 || sides.R.pad === 20);   // octaves or siren: the right hand's height is busy
-  const sirenHeld = !!right && sides.R.pad === 20;
+  // Shift (a left fist): the right hand's pads call presets, not their own effects
+  const shift = shiftHeld(now), rPad = right && !shift ? sides.R.pad : null;
+  shiftPads(shift && right ? sides.R.pad : null);
+  const octHeld = rPad === 16 || rPad === 20;   // octaves or siren: the right hand's height is busy
+  const sirenHeld = rPad === 20;
   if (!(crushHeld || octHeld))
     state.vol = left && right ? norm(dist(left.mid, right.mid) / W, HANDS_NEAR, HANDS_FAR) * VOL_MAX
                               : VOL_DEFAULT;  // volume needs both hands; otherwise back to normal
@@ -2013,8 +1876,8 @@ function frame(nowMs) {
   const octY = octHeld && !sirenHeld ? right.palm[1] / CAM_H : keyOct ? mouseY : null;
   state.octOn = octY !== null && !!oct;
   if (octY !== null) state.oct = pickStep(norm(octY, HOLD_LOW, HOLD_HIGH), state.oct, OCT_STEPS.length, HOLD_HYST);
-  // record stop: both hands in fists for FIST_FRAMES frames (or T held)
-  const fists = keyBrake || (!!left && !!right && sides.L.fistN >= FIST_FRAMES && sides.R.fistN >= FIST_FRAMES);
+  // record stop: both hands held as fists (or T held)
+  const fists = keyBrake || hands.fists(now);
   trackHands(left, right, now);
   if (fists && !brake) startBrake();
   else if (brake?.thrown) {                      // thrown away: stays stopped until two fists come back and open again
@@ -2030,7 +1893,19 @@ function frame(nowMs) {
   if (crushY !== null) crushPick = pickStep(norm(crushY, HOLD_LOW, HOLD_HIGH), crushPick, CRUSH_STEPS.length - 1, HOLD_HYST);
   state.crush = crushY !== null ? 1 + crushPick : 0;
   // beat roll: held while the right thumb stays on the middle fingertip (or B is held)
-  const rollOn = keyRoll || (!!right && sides.R.pad === 12);
+  // presets in force (on the beat) go on top of what the hands set
+  // scratch: Shift + the right hand pinched shut and moved sideways (or G + the mouse moved sideways)
+  const grab = shift && !!right && right.n < SCRATCH_PINCH && sides.R.pad === null;
+  runScratch(grab ? handVx : keyScratch ? (mouseX - lastMouseX) / Math.max(dt, 1e-3) * SCRATCH_MOUSE : null, dt);
+  lastMouseX = mouseX;
+  runDecks(shift && right && !grab ? right.palm[0] / W : null);
+  const pre = runPresets();
+  if (pre.set.filter !== undefined) state.filterStep = Math.min(state.filterStep, pre.set.filter);
+  if (pre.set.echo !== undefined) state.echo = Math.max(state.echo, pre.set.echo);
+  if (pre.set.crush !== undefined) state.crush = Math.max(state.crush, pre.set.crush);
+  if (pre.set.bass) state.bassOn = true;
+  if (pre.set.oct !== undefined && oct) { state.octOn = true; state.oct = pre.set.oct; }
+  const rollOn = keyRoll || rPad === 12;
   updateJungle();
   // air-raid siren: right thumb held on the pinky (or S + mouse); hand height = pitch
   const sirenY = sirenHeld ? norm(right.palm[1] / CAM_H, HOLD_LOW, HOLD_HIGH) : keySiren ? norm(mouseY, HOLD_LOW, HOLD_HIGH) : null;
@@ -2040,6 +1915,12 @@ function frame(nowMs) {
   if (rollOn && !roll && !brake) startRoll(); else if (!rollOn && roll) stopRoll();
   updateRoll();
   applyAudio();
+  midi.send({
+    cc: { speed: leftStep / (SPEED_STEPS.length - 1), filter: state.filterStep / FILTER_OPEN, volume: state.vol / VOL_MAX,
+          echo: state.echo, pinchL: left?.n, pinchR: right?.n },
+    on: { bass: state.bassOn, crush: state.crush > 0, roll: !!roll, octaves: state.octOn, siren: !!siren, stop: !!brake && !brake.up,
+          ...Object.fromEntries(presets.list.map(p => [p.id, pre.active.includes(p.id)])) },
+  });
 
   updateTransport(now);
 
@@ -2092,8 +1973,11 @@ function frame(nowMs) {
   drawGuns(now, dt);
   drawBursts(now);
   if (counting) label(W / 2, CAM_H * 0.42, "RECORDING IN", String(counting), 180);
+  drawLab(now);
+  drawPresets(pre, shift, left);
   drawSubtitles();
-  if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
+  if (crampedShare > CRAMPED) label(W / 2, CAM_H - 110, "", "Your hands leave the picture: move back a little", 30);
+  else if (!left && !right) label(W / 2, CAM_H * 0.32, "", "No hands detected - Show one or both hands", 26);
   g.restore();
 
   // log
@@ -2189,7 +2073,8 @@ $("start").onclick = async () => {
     initGun3D();                                 // build the 3D pistol now so the first shot doesn't stall (off if no WebGL)
     log(`Air DJ started: ${tracks.length} track${tracks.length === 1 ? "" : "s"}`);
     await play(idx);
-    $("rec").disabled = false; $("start").hidden = true;
+    $("rec").disabled = false; $("start").hidden = true; labUi(); renderDecks();
+    sinkMenu().catch(() => {});                  // output names are readable now that the camera is allowed
     status("Running. Show your hands.");
     pumpSubs();                                   // transcribe + translate the whole playlist in the background
   } catch (err) {
@@ -2220,15 +2105,414 @@ addEventListener("keydown", e => {
   if (k === "h") keyOct = true;
   if (k === "s") keySiren = true;
   if (k === "t") keyBrake = true;
+  if (k === "g") keyScratch = true;
+  if (k === "m") mixKey();
+  if (k === "[" || k === "]") setFade(fade + (k === "]" ? 0.1 : -0.1));
+  if (k === "k") clapped();
+  const preset = presets.list.find(x => x.key === k);
+  if (preset) presets.press(preset.id, beatNow());
   if (k === "x") keyThrow = true;               // throw it away (works while the song is held stopped: hold T)
   if (k === "e") { laserOn = !laserOn; log(`Laser eyes ${laserOn ? "on" : "off"}`); }
   if (k === "b") keyRoll = true;
   if (k === "c") keyCrushHeld = true;
   if (k === " ") { e.preventDefault(); togglePause(); }
 });
-addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
-addEventListener("blur", () => { keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
-canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; });   // mouse height stands in for hand height (keys H / C / S)
+addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (k === "g") keyScratch = false; const held = presets.list.find(x => x.key === k); if (held) presets.release(held.id, beatNow()); if (k === "b") keyRoll = false; if (k === "c") keyCrushHeld = false; if (k === "1") keyBass = false; if (k === "h") keyOct = false; if (k === "s") keySiren = false; if (k === "t") keyBrake = false; });
+addEventListener("blur", () => { keyScratch = false; keyRoll = keyCrushHeld = keyOct = keyBrake = keyBass = keySiren = false; });   // a held key must not stick on focus loss
+canvas.addEventListener("mousemove", e => { const r = canvas.getBoundingClientRect(); mouseY = (e.clientY - r.top) / r.height * canvas.height / CAM_H; mouseX = (e.clientX - r.left) / r.width; });   // mouse height stands in for hand height (keys H / C / S)
+
+// ---------------------------------------------------------------- presets
+// Sets of effects switched on with one move, landing on the beat (presets.js keeps the queue and the timing).
+// Three ways in: their keys, the pads in the panel, and Shift gestures: while the left hand is a fist, the right
+// hand's thumb pads and its finger-gun shot call the presets bound to them.
+const presets = createPresets();
+// where the song is, in beats (on its own beat grid; by the clock when nothing with a tempo plays)
+const beatNow = () => source && tracks[idx]?.grid ? (songPos - tracks[idx].grid.phase) * bpm / 60 : performance.now() / 1000 * bpm / 60;
+// (a fist counts for Shift much sooner than two fists count as a record stop: see FIST_QUICK / FIST_HOLD)
+const shiftHeld = now => hands.pose("L", now) === "fist" && !!alive("R", now) && hands.pose("R", now) !== "fist";
+const bound = what => presets.list.find(p => p.bind === what);
+const pressBound = what => { const p = bound(what); if (p) presets.press(p.id, beatNow()); };
+let shiftPad = null;                             // the right-hand pad held under Shift
+function shiftPads(pad) {
+  if (pad === shiftPad) return;
+  const was = shiftPad && bound("pad" + shiftPad);
+  if (was) presets.release(was.id, beatNow());
+  shiftPad = pad;
+  if (pad) pressBound("pad" + pad);
+}
+let presetSig = "";
+function runPresets() {                          // every frame: what is on, and the one-off sound / flash of what just started
+  const pre = presets.tick(beatNow());
+  for (const p of pre.fired) {
+    log(`Preset: ${p.name}`);
+    if (ctx && !paused && p.sound) SOUNDS[p.sound](ctx.currentTime + 0.005, (p.beats || 4) * 60 / (bpm * state.speed));
+    if (p.flash) flashUntil = performance.now() / 1000 + FLASH_TIME;
+  }
+  const sig = pre.active.join() + "|" + pre.pending.map(q => q.id).join();
+  if (sig !== presetSig) {                       // the panel pads: lit while on, blinking while waiting for the beat
+    presetSig = sig;
+    for (const b of $("presetPads").children) {
+      b.classList.toggle("on", pre.active.includes(b.dataset.id));
+      b.classList.toggle("wait", pre.pending.some(q => q.id === b.dataset.id));
+    }
+  }
+  return pre;
+}
+function drawPresets(pre, shift, left) {         // on the video: what is on, what is about to land, and Shift
+  const name = id => presets.list.find(p => p.id === id).name.toUpperCase();
+  const texts = [...pre.pending.map(q => `${name(q.id)}${q.on ? "" : " OFF"} IN ${Math.max(1, Math.ceil(q.in))}`), ...pre.active.map(name)];
+  g.save(); g.textAlign = "left"; g.textBaseline = "top"; g.font = "600 30px -apple-system, Helvetica, Arial, sans-serif";
+  g.shadowColor = "rgba(0,0,0,.9)"; g.shadowBlur = 6;
+  texts.forEach((text, i) => { g.fillStyle = i < pre.pending.length ? "#ffd479" : "#3dff86"; g.fillText(text, 24, 150 + i * 40); });
+  g.restore();
+  if (shift && left) label(left.palm[0], left.palm[1] - 70, "", "SHIFT", 34);
+  if (scratch) label(W / 2, CAM_H * 0.42, "", "SCRATCH", 64);
+  drawDecks();
+}
+const SHIFT_NAMES = { pad12: "middle", pad16: "ring", pad20: "pinky", shot: "gun" };
+$("presetPads").replaceChildren(...presets.list.map(p => {
+  const b = document.createElement("button"), k = document.createElement("kbd");
+  b.dataset.id = p.id; b.textContent = p.name + " "; k.textContent = p.key; b.append(k);
+  b.title = { toggle: "On / off", hold: "On while held", shot: "Fires once" }[p.mode]
+    + (p.quant === 4 ? ", on the next bar" : p.quant ? ", on the next beat" : ", at once")
+    + (p.bind ? `. Shift gesture: left fist + right ${SHIFT_NAMES[p.bind]}` : "");
+  b.onpointerdown = () => presets.press(p.id, beatNow());
+  b.onpointerup = b.onpointerleave = () => { presets.release(p.id, beatNow()); b.blur(); };
+  return b;
+}));
+
+// ---------------------------------------------------------------- two decks
+// Deck A is the playing song with all its effects. Deck B is a second song from the playlist, played in time with
+// A: at A's tempo (decks.js works out the rate) and with its beats pulled onto A's. The crossfader blends the two;
+// when B has taken over it becomes the playing song (deck A) and B is free for the next one.
+//   M           no deck B: load the next song on it. Deck B loaded: mix over to it in MIX_BARS bars, then hand over.
+//   [ and ]     crossfader towards A / B; the slider in the panel; under Shift, where the right hand is (left = A)
+const MIX_BARS = 8;
+let fadeA, fadeB, deckB = null, fade = 0, autoMix = null;   // deckB: { track, src, amp, pos, lastT, per }; autoMix: the beat it began on
+async function loadB(track) {
+  if (!source || !track || track === tracks[idx]) return;
+  ejectB();
+  const i = tracks.indexOf(track);
+  let buf;
+  try { buf = await decode(i); analyse(i, buf); } catch (err) { status(`Can't load ${baseName(track.file.name)} on deck B.`); console.warn(err); return; }
+  if (!source || deckB) return;
+  // start on A's next beat, from B's own first beat, at A's tempo
+  const a = tracks[idx], beat = 60 / bpm, rateA = Math.max(0.25, source.playbackRate.value);
+  const pos = songPos + Math.max(0, ctx.currentTime - lastAudioT) * rateA;
+  let next = a.grid.phase + Math.ceil((pos - a.grid.phase) / beat) * beat;
+  if ((next - pos) / rateA < 0.05) next += beat;
+  const at = ctx.currentTime + (next - pos) / rateA, { rate, per } = tempoRatio(bpm, track.bpm);
+  const src = ctx.createBufferSource(), amp = ctx.createGain();
+  src.buffer = buf; src.playbackRate.value = rate * rateA;
+  amp.gain.setValueAtTime(0, at); amp.gain.linearRampToValueAtTime(1, at + SWITCH_FADE);
+  src.connect(amp); amp.connect(fadeB); src.start(at, track.grid.first);
+  src.onended = () => { amp.disconnect(); if (deckB?.src === src) ejectB(); };
+  deckB = { track, buf, src, amp, pos: track.grid.first, lastT: at, per };
+  log(`Deck B: ${track.file.name} (${track.bpm} BPM, playing at ${Math.round(track.bpm * rate)})`);
+  renderPlaylist(); renderDecks();
+}
+function ejectB() {
+  if (!deckB) return;
+  const { src, amp } = deckB, t = ctx.currentTime;
+  deckB = null; autoMix = null;
+  ramp(amp.gain, 0, SWITCH_FADE); src.onended = () => amp.disconnect();
+  try { src.stop(t + SWITCH_FADE + 0.01); } catch {}
+  setFade(0); renderPlaylist(); renderDecks();
+}
+function setFade(x) {
+  fade = clamp(x, 0, 1);
+  if (ctx) { const { a, b } = fadeGains(deckB ? fade : 0), t = ctx.currentTime; fadeA.gain.setTargetAtTime(a, t, 0.02); fadeB.gain.setTargetAtTime(b, t, 0.02); }
+  $("fade").value = fade;
+}
+// Deck B becomes the playing song, from exactly where it is.
+function takeOver() {
+  if (!deckB) return;
+  const { track, buf, pos, src } = deckB, i = tracks.indexOf(track);
+  const here = pos + Math.max(0, ctx.currentTime - deckB.lastT) * src.playbackRate.value + 0.01 * src.playbackRate.value;
+  ejectB();
+  if (i < 0) return;
+  track.buf = buf;                               // (it may have been freed as "not a neighbour")
+  log(`Deck B takes over: ${track.file.name}`);
+  play(i, here, { immediate: true });
+}
+function mixKey() {
+  if (!source) return;
+  if (!deckB) { if (tracks.length > 1) loadB(tracks[(idx + 1) % tracks.length]); else status("Add a second song to mix into."); }
+  else if (autoMix === null) { autoMix = Math.ceil(beatNow() / 4) * 4; log(`Mixing to deck B over ${MIX_BARS} bars`); }
+}
+// every frame: keep B in time, move the crossfader (hand: 0..1 across the picture under Shift, or null)
+function runDecks(hand) {
+  if (!deckB || !source) return;
+  // B's position is worked out for the same instant as A's (lastAudioT, set at the top of the frame): comparing them
+  // at different moments within a slow frame would look like a beat error that isn't there
+  const t = ctx.currentTime, at = lastAudioT, b = deckB, a = tracks[idx];
+  if (at > b.lastT) { b.pos += (at - b.lastT) * b.src.playbackRate.value; b.lastT = at; }
+  const rateA = source.playbackRate.value;       // follows the speed pinch and a record stop
+  const err = a?.grid && at >= b.lastT ? beatError(songPos, a.grid, bpm, b.pos, b.track.grid, b.track.bpm, b.per) : 0;
+  b.per = tempoRatio(bpm, b.track.bpm).per;
+  b.src.playbackRate.setTargetAtTime(Math.max(0.001, tempoRatio(bpm, b.track.bpm).rate * rateA * beatNudge(err)), t, 0.03);
+  if (autoMix !== null) {
+    const done = (beatNow() - autoMix) / (MIX_BARS * 4);
+    if (done >= 1) { takeOver(); return; }
+    if (done > 0) setFade(done);
+  } else if (hand !== null) setFade(norm(hand, 0.25, 0.75));
+}
+// how far B's beats are from A's right now, in beats (for the tests and for curiosity in the console)
+window.deckError = () => deckB && tracks[idx]?.grid ? beatError(songPos, tracks[idx].grid, bpm, deckB.pos, deckB.track.grid, deckB.track.bpm, deckB.per) : null;
+function drawDecks() {                           // on the video: the crossfader and what is on deck B
+  if (!deckB) return;
+  const w = 360, x = W / 2 - w / 2, y = CAM_H - 70;
+  g.save();
+  g.fillStyle = "rgba(20,20,26,.8)"; g.fillRect(x, y, w, 14);
+  g.fillStyle = "#e9c46a"; g.fillRect(x + fade * (w - 16), y - 6, 16, 26);
+  g.restore();
+  label(x - 24, y - 12, "", "A", 30); label(x + w + 24, y - 12, "", "B", 30);
+  label(W / 2, y - 44, "", `B: ${baseName(deckB.track.file.name)}${autoMix !== null ? "  ·  MIXING" : ""}`, 24);
+}
+function renderDecks() {
+  $("deckB").textContent = deckB ? `B: ${baseName(deckB.track.file.name)} · ${deckB.track.bpm} BPM` : "Deck B: empty. M loads the next song.";
+  $("mix").textContent = deckB ? `Mix over (${MIX_BARS} bars)` : "Load next on B";
+  $("take").disabled = $("eject").disabled = $("fade").disabled = !deckB;
+  $("mix").disabled = !started;
+}
+$("mix").onclick = e => { e.currentTarget.blur(); mixKey(); };
+$("take").onclick = e => { e.currentTarget.blur(); takeOver(); };
+$("eject").onclick = e => { e.currentTarget.blur(); ejectB(); };
+$("fade").oninput = e => { autoMix = null; setFade(+e.target.value); };
+$("fade").onchange = e => e.target.blur();
+renderDecks();
+
+// ---------------------------------------------------------------- moving gestures: clap, swipe, scratch
+// motion.js watches how the hands move. A clap anywhere is a clap sound. Under Shift (left fist), a sideways sweep of
+// the right hand switches track, and the right hand pinched shut "holds the record": moving it sideways scratches.
+// The scratch is a slip scratch, as on a CD deck: the song runs on silently underneath and is back, on time, when
+// you let go.
+const motion = createMotion();
+const SCRATCH_PINCH = 0.15;                      // right pinch below this = holding the record
+const SCRATCH_SPAN = 4;                          // s of the song each side of where it was grabbed that can be scratched
+const SCRATCH_RATE = 0.6, SCRATCH_STILL = 0.08;  // playback speed per hand size / s; below this speed: silence
+const SCRATCH_MOUSE = 8, SCRATCH_FADE = 0.008;   // G key: speed for a mouse crossing the picture in 1 s; s fade (no clicks)
+let handVx = 0, keyScratch = false, mouseX = 0.5, lastMouseX = 0.5, scratch = null;
+
+function clapped() {
+  if (!ctx || paused) return;
+  SOUNDS.CLAP(ctx.currentTime + 0.005); log("Clap");
+}
+function moved(m, now) {                         // every tracked frame: what motion.js saw
+  handVx = m.vx;
+  if (m.clap && !brake) clapped();
+  // (with deck B loaded there is no swipe: the hand's position is the crossfader)
+  if (m.swipe && shiftHeld(now) && !scratch && source && !deckB) { log(`Swipe ${m.swipe}`); if (m.swipe === "right") nextTrack(); else prevTrack(); }
+}
+// speed: how fast the record is pushed (hand sizes / s, signed), or null = not scratching
+function runScratch(speed, dt) {
+  if (speed === null || !source || paused || brake) { if (scratch) stopScratch(); return; }
+  if (!scratch) startScratch();
+  const t = ctx.currentTime, rate = clamp(speed * SCRATCH_RATE, -4, 4), dir = Math.abs(rate) < SCRATCH_STILL ? 0 : Math.sign(rate);
+  if (dir !== scratch.dir) {                     // stopped or turned round: a new player, forwards or backwards
+    scratchVoice(null);
+    if (dir) scratchVoice(dir > 0 ? scratch.fwd : scratch.rev, dir > 0 ? scratch.pos : scratch.len - scratch.pos);
+    scratch.dir = dir;
+  }
+  if (dir) scratch.src.playbackRate.setTargetAtTime(Math.abs(rate), t, 0.015);
+  scratch.pos = clamp(scratch.pos + rate * dt, 0.02, scratch.len - 0.02);
+}
+function scratchVoice(buf, offset) {             // swap the scratch's player (null: just stop it), with tiny fades
+  const t = ctx.currentTime, old = scratch.src;
+  if (old) { ramp(old.__g.gain, 0, SCRATCH_FADE); old.stop(t + SCRATCH_FADE + 0.01); scratch.src = null; }
+  if (!buf) return;
+  const src = ctx.createBufferSource(), amp = ctx.createGain();
+  src.buffer = buf; src.playbackRate.value = 0.01; src.__g = amp; src.onended = () => amp.disconnect();
+  ramp(amp.gain, 1, SCRATCH_FADE, 0); src.connect(amp); amp.connect(songIn); src.start(t, offset);
+  scratch.src = src;
+}
+function startScratch() {                        // copy the stretch around here, forwards and backwards
+  const full = source.buffer, sr = full.sampleRate;
+  const a = Math.floor(Math.max(0, songPos - SCRATCH_SPAN) * sr), b = Math.floor(Math.min(full.duration, songPos + SCRATCH_SPAN) * sr);
+  const fwd = ctx.createBuffer(full.numberOfChannels, b - a, sr), rev = ctx.createBuffer(full.numberOfChannels, b - a, sr);
+  for (let c = 0; c < full.numberOfChannels; c++) {
+    const part = full.getChannelData(c).subarray(a, b);
+    fwd.copyToChannel(part, c); rev.copyToChannel(Float32Array.from(part).reverse(), c);
+  }
+  scratch = { fwd, rev, len: (b - a) / sr, pos: songPos - a / sr, dir: 0, src: null };
+  ramp(songGain.gain, 0, SCRATCH_FADE);
+  log("Scratch");
+}
+function stopScratch() {
+  scratchVoice(null); scratch = null;
+  if (!roll) ramp(songGain.gain, 1, 0.03);
+}
+
+// ---------------------------------------------------------------- outputs: MIDI and the sound device
+// MIDI (midi.js): the hands, effects and presets go out as knobs and notes; notes coming in call presets.
+const midi = createMidi({
+  presetIds: presets.list.map(p => p.id),
+  onPreset: (id, down) => { if (down) presets.press(id, beatNow()); else presets.release(id, beatNow()); },
+});
+async function midiMenu(wanted) {                  // (re)fill the menu from the browser's MIDI outputs; wanted: the name to select
+  const outs = await midi.outputs(), want = outs.find(o => o.name === wanted);
+  // built from elements: a device name is untrusted text
+  $("midiOut").replaceChildren(new Option("off", ""), ...outs.map(o => new Option(o.name, o.id, false, o === want)));
+  midi.use(want?.id);
+  if (!outs.length) status("No MIDI outputs found. On a Mac: Audio MIDI Setup > MIDI Studio > IAC Driver > Device is online.");
+}
+if (!midi.supported()) $("midiOut").replaceChildren(new Option("not in this browser", "")), $("midiOut").disabled = true;
+else midi.allowed().then(ok => { if (ok && store.get("handdj.midiOut")) return midiMenu(store.get("handdj.midiOut")); }).catch(err => console.warn("midi:", err));
+$("midiOut").onchange = async e => {
+  const sel = e.target; sel.blur();
+  try {
+    if (sel.value === "?") { await midiMenu(store.get("handdj.midiOut")); return; }   // "connect...": Chrome asks, then the list
+    midi.use(sel.value);
+    store.set("handdj.midiOut", sel.value ? sel.selectedOptions[0].text : "");
+  } catch (err) { console.warn("midi:", err); sel.value = ""; status("MIDI was blocked: allow it in Chrome's address bar."); }
+};
+
+// Where the sound plays. The menu shows names once camera access has been granted; the choice is remembered by name.
+async function sinkMenu() {
+  if (!AudioContext.prototype.setSinkId) { $("sink").disabled = true; return; }
+  const outs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audiooutput" && d.label && d.deviceId !== "default");
+  const want = outs.find(d => d.label === store.get("handdj.sink"));
+  $("sink").replaceChildren(new Option("default output", ""), ...outs.map(d => new Option(d.label, d.deviceId, false, d === want)));
+  if (ctx) await useSink(want?.deviceId || "");
+}
+const useSink = id => ctx.setSinkId(id).catch(err => { console.warn("sound output:", err); status("Couldn't switch the sound output."); });
+$("sink").onchange = e => {
+  store.set("handdj.sink", e.target.value ? e.target.selectedOptions[0].text : "");
+  e.target.blur();
+  if (ctx) useSink(e.target.value);
+};
+navigator.mediaDevices?.addEventListener?.("devicechange", () => sinkMenu().catch(() => {}));
+sinkMenu().catch(() => {});
+
+// ---------------------------------------------------------------- gesture lab
+// Record takes of each gesture (the hand points plus the cues you followed) and see how well they were recognised.
+// lab.js does the replaying and scoring; takes are kept in the browser (db.js) and can be exported as a file.
+const LAB_GESTURES = catalogue();
+const LAB_PRE = 2.5;                             // s between pressing Record and the take starting
+let labTakes = [], lab = null;                   // lab: the take being recorded { gest, plan, t0, frames, queue }
+$("labGesture").replaceChildren(...LAB_GESTURES.map(x => new Option(x.name, x.id)));
+
+function labStart(queue) {                       // queue: gesture ids to record, one take each
+  const gest = LAB_GESTURES.find(x => x.id === queue[0]);
+  lab = { gest, plan: cuesFor(gest), t0: performance.now() / 1000 + LAB_PRE, frames: [], queue: queue.slice(1) };
+  $("labGesture").value = gest.id;
+  labUi();
+}
+function labFrame(seen, now) {                   // every tracked frame: a running take keeps the hands' points
+  if (!lab) return;
+  const t = now - lab.t0;
+  if (t >= 0 && t < lab.plan.secs) lab.frames.push({ t: Math.round(t * 1000) / 1000, hands: seen.map(packHand) });
+}
+function drawLab(now) {                          // the cue banner; also ends the take when its time is up
+  if (!lab) return;
+  const t = now - lab.t0, { gest, plan } = lab;
+  if (t >= plan.secs) { labFinish(); return; }
+  const cue = t < 0 ? { text: `Next: ${gest.say}`, on: false, left: -t } : cueAt(gest, plan, t);
+  // big enough to read from a step back: a banner on top, and a green frame around the picture while "do it now"
+  const w = Math.min(W - 40, 1100), x = (W - w) / 2, y = 20, h = 190, font = "-apple-system, Helvetica, Arial, sans-serif";
+  g.save();
+  if (cue.on) { g.strokeStyle = "#3dff86"; g.lineWidth = 14; g.strokeRect(7, 7, W - 14, CAM_H - 14); }
+  g.fillStyle = cue.on ? "rgba(18,120,62,.92)" : "rgba(18,18,24,.9)"; g.fillRect(x, y, w, h);
+  g.fillStyle = "#e9c46a"; g.fillRect(x, y + h - 8, w * clamp(t / plan.secs, 0, 1), 8);   // how far through the take
+  g.textAlign = "center"; g.textBaseline = "middle"; g.fillStyle = "#fff";
+  g.font = `600 26px ${font}`; g.fillText(`GESTURE LAB · ${gest.name}`, W / 2, y + 32, w - 24);
+  g.font = `600 ${cue.text.length > 12 ? 40 : 88}px ${font}`;
+  g.fillText(cue.text + (cue.left > 0.05 && cue.text !== "NOW" ? `   ${Math.ceil(cue.left)}` : ""), W / 2, y + 108, w - 24);
+  g.restore();
+}
+function labFinish() {
+  const { gest, plan, frames, queue } = lab;
+  lab = null;
+  const take = { id: `${Date.now()}-${gest.id}`, v: TAKE_VERSION, gesture: gest.id, at: new Date().toISOString(),
+                 secs: plan.secs, cues: plan.cues, view: { vw: video.videoWidth, vh: video.videoHeight }, frames };
+  labTakes.push(take);
+  log(`Lab | ${gest.name}: ${describe(summarize(gest, [scoreTake(gest, take, replay(take, { ...trainedHow(), flipVote: flipOf(labTakes) }))]))}`);
+  dbRun("takes", "readwrite", s => s.put(take)).catch(err => {
+    console.warn("lab:", err); status("Couldn't keep this take in the browser: export it before closing the tab.");
+  });
+  renderLab();
+  if (queue.length) labStart(queue); else { labUi(); status("Take recorded: results are in the Gesture Lab table."); }
+}
+function labUi() {
+  $("labRec").disabled = $("labAll").disabled = !started;
+  $("labRec").textContent = lab ? "■ Stop" : "● Record take";
+  $("labRec").classList.toggle("on", !!lab);
+  $("labAll").hidden = !!lab;
+  $("labGesture").disabled = !!lab;
+}
+function renderLab() {
+  const mark = { good: "✓", shaky: "~", poor: "✕" };
+  const rows = report(LAB_GESTURES, labTakes, trainedHow());
+  $("labTable").replaceChildren(...rows.map(({ g: gest, takes, summary }) => {
+    const tr = document.createElement("tr"), name = document.createElement("td"), res = document.createElement("td");
+    name.textContent = gest.name;
+    res.textContent = summary ? `${mark[summary.grade]} ${describe(summary)}` : "–";
+    res.className = summary?.grade || "";
+    if (takes.length) res.append(rowButton("x", "✕", `Delete the ${takes.length} take${takes.length === 1 ? "" : "s"} of this gesture`, () => labDelete(t => t.gesture === gest.id)));
+    tr.title = `${takes.length} take${takes.length === 1 ? "" : "s"}. Click to choose this gesture.`;
+    tr.onclick = () => { if (!lab) $("labGesture").value = gest.id; };
+    tr.append(name, res);
+    return tr;
+  }));
+  $("labCount").textContent = labTakes.length ? `${labTakes.length} take${labTakes.length === 1 ? "" : "s"}` : "";
+  // trained or not, and how the built-in rules and the trained hand compare on these takes
+  $("labUse").disabled = !trained; $("labForget").hidden = !trained;
+  const good = list => `${list.filter(r => r.summary?.grade === "good").length}/${list.filter(r => r.summary).length}`;
+  $("labModel").textContent = !trained ? "Not trained. Record every gesture, then Teach my hand: it learns your own hands."
+    : `Trained on ${trained.frames} frames` + (trained.checked === null ? "" : `, right on ${Math.round(trained.checked * 100)}% of frames it hadn't seen`)
+      + (labTakes.length ? `. Good gestures: built-in ${good(trainedHow() ? report(LAB_GESTURES, labTakes) : rows)}, trained ${good(trainedHow() ? rows : report(LAB_GESTURES, labTakes, { classify: trainedFn, pinch: trained.pinch }))}.` : ".");
+}
+$("labUse").checked = !!trained && store.get("handdj.useTrained") !== "0";
+$("labUse").onchange = e => { store.set("handdj.useTrained", e.target.checked ? "1" : "0"); renderLab(); };
+$("labTeach").onclick = e => {
+  const b = e.currentTarget; b.blur(); b.disabled = true; b.textContent = "Learning...";
+  setTimeout(() => {                             // (after the button has repainted: training takes a second or two)
+    try {
+      const got = teach(LAB_GESTURES, labTakes);
+      if (got.missing) status(`Record these first: ${got.missing.join(", ")}.`);
+      else {
+        setTrained(got); $("labUse").checked = true;
+        store.set("handdj.trained", JSON.stringify(got)); store.set("handdj.useTrained", "1");
+        status("Learned your hands. Record new takes to see how it does.");
+        log(`Lab | trained on ${got.frames} frames` + (got.checked === null ? "" : `, ${Math.round(got.checked * 100)}% right on unseen frames`));
+      }
+    } catch (err) { console.error(err); status(`Couldn't learn from these takes: ${err.message}`); }
+    b.disabled = false; b.textContent = "Teach my hand"; renderLab();
+  }, 30);
+};
+$("labForget").onclick = () => {
+  if (!confirm("Forget what was learned about your hands? The takes stay.")) return;
+  setTrained(null); store.set("handdj.trained", ""); $("labUse").checked = false; renderLab();
+};
+function labDelete(which) {
+  const gone = labTakes.filter(which);
+  labTakes = labTakes.filter(t => !which(t));
+  dbRun("takes", "readwrite", s => { for (const t of gone) s.delete(t.id); }).catch(err => console.warn("lab:", err));
+  renderLab();
+}
+$("labRec").onclick = e => {
+  e.currentTarget.blur();
+  if (lab) { lab = null; labUi(); status("Take stopped, nothing kept."); } else labStart([$("labGesture").value]);
+};
+$("labAll").onclick = e => { e.currentTarget.blur(); labStart(LAB_GESTURES.map(x => x.id)); };
+$("labClear").onclick = () => { if (labTakes.length && confirm(`Delete all ${labTakes.length} gesture takes?`)) labDelete(() => true); };
+$("labExport").onclick = () => {
+  if (!labTakes.length) { status("No takes to export yet."); return; }
+  const name = saveTake(new Blob([JSON.stringify({ app: "air-dj", v: TAKE_VERSION, takes: labTakes })], { type: "application/json" }), "json", "air-dj-gestures");
+  status(`Saved ${name}.`);
+};
+$("labImport").onchange = async e => {
+  const file = e.target.files[0]; e.target.value = "";
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text()), have = new Set(labTakes.map(t => t.id));
+    const fresh = (Array.isArray(data) ? data : data.takes).filter(t => validTake(t) && !have.has(t.id) && have.add(t.id));
+    labTakes.push(...fresh);
+    await dbRun("takes", "readwrite", s => { for (const t of fresh) s.put(t); }).catch(err => console.warn("lab:", err));
+    renderLab(); status(`Imported ${fresh.length} take${fresh.length === 1 ? "" : "s"}.`);
+  } catch (err) { console.warn("lab import:", err); status("That file isn't a gesture export."); }
+};
+dbRun("takes", "readonly", s => s.getAll()).then(list => { labTakes = list.filter(validTake); }, err => console.warn("lab:", err)).then(renderLab);
 
 // ---------------------------------------------------------------- recording
 // Record now, set the sync after. During a take nothing is guessed or shifted: the picture is encoded (H.264, the
@@ -2475,11 +2759,11 @@ async function muxTake(take, sound) {            // the recorded picture + a mix
   muxer.finalize();
   return sink.blob("video/mp4");
 }
-function saveTake(blob, ext) {
+function saveTake(blob, ext, name = "air-dj") {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   const d = new Date(), two = n => String(n).padStart(2, "0");   // local date and time, e.g. air-dj-2026-11-27-183205
-  a.download = `air-dj-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${ext}`;
+  a.download = `${name}-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   return a.download;
